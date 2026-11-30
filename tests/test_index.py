@@ -17,12 +17,12 @@ def small_index(positions: bool = False):
 
 def test_postings_sorted_and_tf():
     index = small_index()
-    for plist in index.postings.values():
+    for plist in index.values():
         ids = [p.doc_id for p in plist]
         assert ids == sorted(ids)
         assert len(ids) == len(set(ids))
     # "event" appears in asyncio.md (2x) and dict.rst (1x)
-    assert sorted(p.tf for p in index.postings["event"]) == [1, 2]
+    assert sorted(p.tf for p in index["event"]) == [1, 2]
 
 
 def test_doc_lengths_and_meta():
@@ -65,7 +65,7 @@ def test_round_trip_all_formats(tmp_path):
         path = tmp_path / f"index.{fmt}"
         store.save(index, path, fmt)
         loaded = store.load(path)
-        assert loaded.postings == index.postings, fmt
+        assert loaded == index, fmt  # Mapping equality: same terms, same postings
         assert loaded.doc_lengths == index.doc_lengths
         assert loaded.doc_meta == index.doc_meta
 

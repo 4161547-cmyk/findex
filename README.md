@@ -253,3 +253,127 @@ skip pointers or compressed postings, the merge wins everywhere — which is why
 real engines use it.
 
 *Machine for all Lab 2 numbers: same as Lab 1.*
+
+---
+
+## Lab 3 — Ranking and the object model
+
+**Goal:** turn the bag of dicts into an object that behaves like Python, and
+turn Boolean matching into a ranked list.
+
+### What is where
+
+| Module | What it does |
+|---|---|
+| `src/findex/index.py` | `class Index(collections.abc.Mapping[str, list[Posting]])`: `len(ix)` (terms), `term in ix`, `ix[term]` (`KeyError` if absent), `for t in ix`, `repr(ix)`; `num_docs` (`@property`), `avg_doc_length` (`@cached_property`), `doc_length()`, `df()`, `close()`. `keys/items/get/==` come free from `Mapping`. |
+| `src/findex/store.py` | `open_index(path)` — a `@contextmanager`: load, `yield`, and `index.close()` in `finally`, so the index is released even if the `with` body raises (tested). |
+| `src/findex/ranking.py` | `TfIdf` and `BM25(k1=1.5, b=0.75)` — two independent callables `scorer(term, posting, index) -> float`, no common base class. `Searcher.search(query, scorer, k)` accumulates `score[doc_id] += ...` and takes the top-k with `heapq.nlargest` (O(n log k)). Results are `SearchResult` dataclasses with `order=True` (score first). |
+| `src/findex/query.py` | recursive-descent parser → tree of `Term` / `Phrase` / `And` / `Or` / `Not` (frozen dataclasses); nodes overload `&`, `\|`, `~`; `node.evaluate(index, engine)` uses the Lab 2 merges. Phrases check positions: word *i* must be at `p + i`. |
+| `src/findex/timing.py` | `@timed` with `functools.wraps`, logs `"<name> took X ms"` at DEBUG. Used on `build_index`, `load`, `save`, `Searcher.search`. |
+| `src/findex/snippets.py` | ±80 characters around the place with the most distinct query terms (sliding window over the matches), terms wrapped in `**…**`. |
+| `scripts/sanity_lab03.py`, `scripts/eval_lab03.py` | the sanity checks and the P@5 table below |
+
+`lru_cache`: `Searcher` wraps its query → ranked-ids method in
+`functools.lru_cache(maxsize=256)` *per instance* (the `Index` itself is a
+`Mapping`, so it is unhashable by design: `Mapping` defines `__eq__`, which
+sets `__hash__ = None`; an identity hash would break the hashing contract).
+A second small LRU caches snippets per `(doc_id, terms)`.
+
+### Demo: `with open_index` → parentheses + phrase → ranked snippets
+
+```text
+$ uv run python -m findex.search index.bin 'python AND (async OR await) NOT java "event loop"' 'unicode normalization' 'unicode normalization' --k 3 -v
+DEBUG findex.timing: load took 2152.6 ms
+DEBUG findex.timing: Searcher.search took 9.9 ms
+
+'python AND (async OR await) NOT java "event loop"': top 3 (bm25, 10.1 ms)
+   27.794  A conceptual overview of asyncio  (cpython/howto/a-conceptual-overview-of-asyncio.rst)
+      …am coro_b(). I sure hope no one hogs the **event** **loop**...") **async** def main(): task_b = asyncio.create_task(coro_b()) …
+   27.350  Developing with asyncio  (cpython/library/asyncio-dev.rst)
+      …thread. While a Task is running in the **event** **loop**, no other Tasks can run in the same thread. When a Task executes an ``**await**`` expression…
+   26.952  Using async and await  (flask/async-await.rst)
+      …functions if Flask is installed with the ``**async**`` extra (``pip install flask[**async**]``). This allows views to be defined with ``**async** def`` and use ``**await**``…
+DEBUG findex.timing: Searcher.search took 5.9 ms
+
+'unicode normalization': top 3 (bm25, 6.0 ms)
+   12.449  Django 4.2.29 release notes  (django/releases/4.2.29.txt)
+      …denial-of-service vulnerability in ``URLField`` via **Unicode** **normalization** on Windows…
+   ...
+DEBUG findex.ranking: cache hit for 'unicode normalization'
+DEBUG findex.timing: Searcher.search took 0.2 ms
+
+cache: CacheInfo(hits=1, misses=2, maxsize=256, currsize=2)
+```
+
+The repeated query is answered from the cache: **5.9 ms → 0.2 ms**, and the
+log line `cache hit` plus `CacheInfo(hits=1, …)` show it.
+
+The parsed tree of the first query (`parse(...)`):
+
+```python
+And(And(And(Term('python'), Or(Term('async'), Term('await'))), Not(Term('java'))), Phrase(('event', 'loop')))
+```
+
+### The three ranking sanity checks (`uv run python scripts/sanity_lab03.py index.bin`)
+
+**1. A rare term outranks a common one.** `df("function") = 1154`,
+`df("memoryview") = 58` (of 2,915 docs). BM25 idf: 0.93 vs 3.91. One
+occurrence in an average-length document: `function` → 0.93,
+`memoryview` → 3.91. For the query `function OR memoryview`, all of the top 3
+contain `memoryview` (top: `cpython/c-api/memoryview.rst`, 11.61).
+
+**2. The 20th repetition adds almost nothing** (term `generator`, document of
+average length, 1,710 tokens):
+
+| tf | BM25 | gain | TF-IDF | gain |
+|---|---|---|---|---|
+| 1 | 2.688 | +2.688 | 2.689 | +2.689 |
+| 2 | 3.840 | +1.152 | 4.553 | +1.864 |
+| 3 | 4.480 | +0.640 | 5.644 | +1.090 |
+| 10 | 5.842 | | 8.882 | |
+| 19 | 6.227 | | 10.608 | |
+| 20 | 6.250 | **+0.023** | 10.746 | +0.138 |
+
+The 20th occurrence adds 2% of what the 2nd added; BM25 can never exceed
+`idf · (k1 + 1)` = 6.72 for this term, whereas TF-IDF keeps growing with `log tf`.
+
+**3. A short document with one match outranks a very long one with one match**
+(term `decorator`, tf = 1 in both):
+
+| Document | Tokens | BM25 | TF-IDF |
+|---|---|---|---|
+| `pytest/yieldfixture.rst` | 51 | **4.734** | 2.669 |
+| `cpython/reference/datamodel.rst` | 21,654 | 0.427 | 2.669 |
+
+TF-IDF cannot tell them apart; BM25 with `b = 0.75` does. With `b = 0` both get 2.667.
+
+### precision@5: TF-IDF vs BM25 (`uv run python scripts/eval_lab03.py index.bin`)
+
+10 queries; for each I listed, *before* running them, the documents whose main
+topic is the query (`eval/queries.json`). P@5 = relevant results in the top 5 / 5.
+
+| Query | P@5 TF-IDF | P@5 BM25 |
+|---|---|---|
+| `asyncio event loop` | 0.8 | 0.6 |
+| `dataframe groupby` | 0.2 | 0.4 |
+| `pytest fixture scope` | 0.4 | 0.4 |
+| `django queryset filter` | 0.6 | 0.2 |
+| `numpy broadcasting` | 0.4 | 0.6 |
+| `fastapi dependencies yield` | 0.4 | 0.4 |
+| `unicode normalization NFC` | 0.4 | 0.4 |
+| `global interpreter lock threads` | 0.8 | 0.8 |
+| `cross validation` | 0.2 | 0.2 |
+| `flask blueprint` | 0.6 | 0.4 |
+| **mean** | **0.48** | **0.44** |
+
+Small and noisy, as expected — and BM25 does **not** win here. Looking at the
+misses explains why: TF-IDF's mistakes are long changelogs and release notes
+(`pytest/changelog.rst`, `numpy/changelog/*`) that mention the terms many
+times; BM25 fixes those (length normalization) but then over-rewards *short*
+pages that mention the terms once or twice (`django/topics/db/examples/many_to_many.txt`,
+`flask/patterns/urlprocessors.rst`), while the big reference pages I marked
+relevant (`django/ref/models/querysets.txt`, 25 K tokens) get pushed down. On
+a corpus where the best answer is often the longest page, `b = 0.75` is too
+strong; tuning `b` (and weighting titles) is the obvious next experiment.
+`unicode normalization NFC` returns only 2 documents because query terms are
+ANDed, so P@5 ≤ 0.4.

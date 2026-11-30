@@ -27,6 +27,7 @@ from pathlib import Path
 
 from findex import store
 from findex.corpus import iter_documents
+from findex.experiments import build_postings_variant
 from findex.index import build_index
 from findex.search import ENGINES
 
@@ -37,7 +38,10 @@ def child_build(root: str, limit: int | None, kind: str, positions: bool, out: s
     """Runs inside a subprocess: build one variant under tracemalloc, pickle it."""
     docs = itertools.islice(iter_documents(Path(root)), limit)
     tracemalloc.start()
-    index = build_index(docs, kind=kind, positions=positions)  # type: ignore[arg-type]
+    if positions:
+        index: object = build_index(docs, positions=True)
+    else:
+        index = build_postings_variant(docs, kind)  # type: ignore[arg-type]
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     with open(out, "wb") as f:
@@ -116,10 +120,10 @@ def main() -> None:
         print(f"| {fmt} | {f.stat().st_size / MiB:.1f} MiB | {t_save:.2f} s | {t_load:.2f} s |", flush=True)
 
     print("\n### Boolean engines: merge vs set\n")
-    by_df = sorted(index.postings, key=lambda t: len(index.postings[t]))
+    by_df = sorted(index, key=index.df)
     common = by_df[-2:][::-1]
     rare = by_df[:2]
-    mid = [t for t in by_df if 500 <= len(index.postings[t]) <= 600][:2]
+    mid = [t for t in by_df if 500 <= index.df(t) <= 600][:2]
     print("| Terms (df) | Op | merge | set | faster |")
     print("|---|---|---|---|---|")
     skewed = [common[0], rare[0]]
@@ -127,7 +131,7 @@ def main() -> None:
         if len(pair) < 2:
             continue
         a, b = (index.doc_ids(t) for t in pair)
-        name = " / ".join(f"`{t}` ({len(index.postings[t])})" for t in pair)
+        name = " / ".join(f"`{t}` ({index.df(t)})" for t in pair)
         for op in ("AND", "OR"):
             tm = min(timeit.repeat(lambda op=op, a=a, b=b: ENGINES["merge"][op](a, b), number=200, repeat=5)) / 200
             ts = min(timeit.repeat(lambda op=op, a=a, b=b: ENGINES["set"][op](a, b), number=200, repeat=5)) / 200
