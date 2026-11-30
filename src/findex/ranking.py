@@ -1,8 +1,9 @@
 """Ranking: TF-IDF and BM25 scorers, top-k search with a query cache.
 
 A *scorer* is anything callable as ``scorer(term, posting, index) -> float``.
-``TfIdf`` and ``BM25`` are two independent implementations of that protocol;
-neither inherits from a base class - duck typing is the contract.
+That contract is the :class:`Scorer` ``typing.Protocol``. ``TfIdf`` and ``BM25``
+do not inherit from it: pyright checks *structurally* that their ``__call__``
+has a compatible signature.
 """
 
 from __future__ import annotations
@@ -12,8 +13,8 @@ import heapq
 import logging
 import math
 from collections import defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal, Protocol
 
 from findex.index import Index
 from findex.models import Posting
@@ -24,14 +25,26 @@ from findex.timing import timed
 
 log = logging.getLogger(__name__)
 
-Scorer = Callable[[str, Posting, Index], float]
+
+class Scorer(Protocol):
+    """Structural interface: any hashable object callable like this is a scorer.
+
+    Hashable because scorers are part of the query-cache key.
+    """
+
+    def __call__(self, term: str, posting: Posting, index: Index, /) -> float: ...
+
+    def __hash__(self) -> int: ...
+
+
+type ScorerName = Literal["bm25", "tfidf"]
 
 
 @dataclass(frozen=True)
 class TfIdf:
     """score = (1 + log tf) * log(N / df). Frozen -> hashable -> usable as a cache key."""
 
-    def __call__(self, term: str, posting: Posting, index: Index) -> float:
+    def __call__(self, term: str, posting: Posting, index: Index, /) -> float:
         df = index.df(term)
         if not df or not posting.tf:
             return 0.0
@@ -57,11 +70,11 @@ class BM25:
         norm = self.k1 * (1.0 - self.b + self.b * doc_len / avg_len)
         return tf * (self.k1 + 1.0) / (tf + norm)
 
-    def __call__(self, term: str, posting: Posting, index: Index) -> float:
+    def __call__(self, term: str, posting: Posting, index: Index, /) -> float:
         return self.idf(term, index) * self.tf_part(posting.tf, index.doc_length(posting.doc_id), index.avg_doc_length)
 
 
-SCORERS: dict[str, Scorer] = {"bm25": BM25(), "tfidf": TfIdf()}
+SCORERS: dict[ScorerName, Scorer] = {"bm25": BM25(), "tfidf": TfIdf()}
 
 
 @dataclass(frozen=True, order=True)
@@ -126,7 +139,7 @@ class Searcher:
         ranked = self._ranked(" ".join(query.split()), scorer, k, engine)
         if self._ranked.cache_info().hits > hits_before:
             log.debug("cache hit for %r", query)
-        terms = frozenset(parse(query).terms()) if snippets else frozenset()
+        terms: frozenset[str] = frozenset(parse(query).terms()) if snippets else frozenset()
         results: list[SearchResult] = []
         for doc_id, score in ranked:
             meta = self.index.meta(doc_id)
@@ -134,7 +147,8 @@ class Searcher:
             results.append(SearchResult(score, doc_id, meta.title, meta.path, snip))
         return results
 
-    def cache_info(self) -> functools._CacheInfo:
+    # functools has no public name for the CacheInfo named tuple type:
+    def cache_info(self) -> functools._CacheInfo:  # pyright: ignore[reportPrivateUsage]
         return self._ranked.cache_info()
 
 

@@ -72,7 +72,9 @@ def make_snippet(text: str, terms: Collection[str], *, width: int = 80, mark: tu
     return f"{'…' if lo > 0 else ''}{body}{'…' if hi < len(text) else ''}"
 
 
-def snippet_for(root: str | None, path: str, terms: Collection[str], **kwargs: object) -> str:
+def snippet_for(
+    root: str | None, path: str, terms: Collection[str], *, width: int = 80, mark: tuple[str, str] = ("**", "**")
+) -> str:
     """Read the document from the corpus and build its snippet ('' if unavailable)."""
     if root is None:
         return ""
@@ -81,4 +83,4 @@ def snippet_for(root: str | None, path: str, terms: Collection[str], **kwargs: o
         text = file.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    return make_snippet(text, terms, **kwargs)  # type: ignore[arg-type]
+    return make_snippet(text, terms, width=width, mark=mark)

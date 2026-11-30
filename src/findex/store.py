@@ -18,7 +18,7 @@ import pickle
 import struct
 import sys
 from array import array
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -61,7 +61,7 @@ def load(path: Path) -> Index:
 
 
 @contextmanager
-def open_index(path: Path) -> Iterator[Index]:
+def open_index(path: Path) -> Generator[Index]:
     """``with open_index(p) as ix:`` - load, and always release, even on an exception.
 
     Everything before ``yield`` is ``__enter__``; the ``finally`` is ``__exit__``.
