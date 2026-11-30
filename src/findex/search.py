@@ -1,9 +1,10 @@
-"""Boolean search over the inverted index.
+"""Boolean merges, and the search command.
 
-    python -m findex.search index.bin "query" [--engine merge|set] [--k 10]
+    python -m findex.search index.bin "query" ["query2" ...] [--scorer bm25|tfidf] [--engine merge|set] [-v]
 
-Query syntax (Lab 2, evaluated left to right): ``a b`` = a AND b,
-``a OR b``, ``a NOT b``. Example: ``async await NOT asyncio``.
+The two-pointer merges (Lab 2) are used by the query tree (``findex.query``)
+to evaluate AND / OR / NOT; ``--engine set`` swaps them for set operations.
+``boolean_search`` is the Lab 2 left-to-right evaluator, kept for comparison.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
-from findex.index import InvertedIndex
+from findex.index import Index
 from findex.tokenize import tokenize
 
 Engine = Literal["merge", "set"]
@@ -100,7 +101,7 @@ ENGINES: dict[str, dict[str, Op]] = {
 }
 
 
-def boolean_search(index: InvertedIndex, query: str, engine: Engine = "merge") -> list[int]:
+def boolean_search(index: Index, query: str, engine: Engine = "merge") -> list[int]:
     """Left-to-right evaluation: ``a b OR c NOT d`` = ((a AND b) OR c) NOT d."""
     ops = ENGINES[engine]
     result: Sequence[int] | None = None
@@ -117,30 +118,49 @@ def boolean_search(index: InvertedIndex, query: str, engine: Engine = "merge") -
 
 
 def main(argv: list[str] | None = None) -> None:
-    from findex import store
+    import logging
 
-    parser = argparse.ArgumentParser(prog="python -m findex.search", description="Boolean search")
+    from findex.query import PositionsRequiredError, QuerySyntaxError
+    from findex.ranking import SCORERS, Searcher
+    from findex.store import open_index
+
+    parser = argparse.ArgumentParser(prog="python -m findex.search", description="Ranked search")
     parser.add_argument("index", type=Path)
-    parser.add_argument("query")
-    parser.add_argument("--engine", choices=("merge", "set"), default="merge")
+    parser.add_argument("queries", nargs="+", help="one or more queries (repeat one to see the cache hit)")
+    parser.add_argument("--scorer", choices=sorted(SCORERS), default="bm25")
+    parser.add_argument("--engine", choices=("merge", "set"), default="merge", help="Boolean evaluation engine")
     parser.add_argument("--k", type=int, default=10, help="how many results to print")
+    parser.add_argument("-v", "--verbose", action="store_true", help="log timings and cache hits")
+    parser.add_argument("--trace-memory", action="store_true", help="report peak memory (slows loading ~5x)")
     args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
+    )
 
-    tracemalloc.start()
-    t0 = time.perf_counter()
-    index = store.load(args.index)
-    t_load = time.perf_counter() - t0
-    t0 = time.perf_counter()
-    hits = boolean_search(index, args.query, args.engine)
-    t_search = time.perf_counter() - t0
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-
-    print(f"{len(hits):,} documents match {args.query!r}")
-    for doc_id in hits[: args.k]:
-        meta = index.doc_meta[doc_id]
-        print(f"  [{doc_id:>5}] {meta.title}  ({meta.path})")
-    print(f"load {t_load:.2f} s, search {t_search * 1000:.2f} ms ({args.engine}), peak memory {peak / 2**20:.1f} MiB")
+    if args.trace_memory:
+        tracemalloc.start()
+    t_start = time.perf_counter()
+    with open_index(args.index) as index:
+        searcher = Searcher(index)
+        for query in args.queries:
+            t0 = time.perf_counter()
+            try:
+                results = searcher.search(query, SCORERS[args.scorer], args.k, engine=args.engine)
+            except (QuerySyntaxError, PositionsRequiredError) as e:
+                print(f"error in {query!r}: {e}")
+                continue
+            elapsed = time.perf_counter() - t0
+            print(f"\n{query!r}: top {len(results)} ({args.scorer}, {elapsed * 1000:.1f} ms)")
+            for r in results:
+                print(f"  {r}")
+                if r.snippet:
+                    print(f"      {r.snippet}")
+        print(f"\ncache: {searcher.cache_info()}")
+    print(f"total {time.perf_counter() - t_start:.2f} s (load + queries)")
+    if args.trace_memory:
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        print(f"peak memory {peak / 2**20:.1f} MiB")
 
 
 if __name__ == "__main__":
