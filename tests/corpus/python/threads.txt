@@ -1,0 +1,4 @@
+Threads and the GIL
+
+The GIL lets one thread run Python bytecode at a time. Threads help when the
+program waits for I/O; processes help when it computes.
