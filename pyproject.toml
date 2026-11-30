@@ -1,0 +1,26 @@
+[project]
+name = "findex"
+version = "0.1.0"
+description = "A full-text search engine over the documentation of the Python ecosystem"
+readme = "README.md"
+authors = [{ name = "4161547-cmyk", email = "4161547@stud.kai.edu.ua" }]
+requires-python = ">=3.12"
+dependencies = []
+
+[build-system]
+requires = ["uv_build>=0.8,<0.12"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]  # Cyrillic / typographic quotes in tests and docs are intended
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
