@@ -1,5 +1,7 @@
 # findex — a search engine over the Python ecosystem's documentation
 
+[![CI](https://github.com/4161547-cmyk/findex/actions/workflows/ci.yml/badge.svg)](https://github.com/4161547-cmyk/findex/actions/workflows/ci.yml)
+
 `findex` is a full-text search engine built step by step in the course
 *Python — Build a Search Engine*. Each lab adds one language feature and one
 piece of the engine; every lab is tagged in git (`lab-01`, `lab-02`, ...).
@@ -30,11 +32,24 @@ uv run python scripts/fetch_corpus.py        # -> data/cpython, data/django, ...
 The script uses `git` (sparse checkout of the docs folder only) if it is
 installed, otherwise downloads the repository zip from GitHub.
 
-## Setup
+## Install and use
 
 ```bash
-uv sync                      # create .venv with the dev tools
-uv run pytest                # run the tests
+uv tool install .                       # or: uv tool install findex-0.4.0-py3-none-any.whl
+findex index data/ --out index.bin      # build (with a rich progress bar)
+findex search index.bin 'python (async OR await) NOT java "event loop"'
+findex search index.bin "dataframe groupby" --json | jq .title
+findex stats index.bin
+findex -vv search index.bin "query"     # DEBUG logs (timings, cache hits) on stderr
+```
+
+## Develop
+
+```bash
+uv sync                      # .venv with the dev tools from uv.lock
+uv run pytest                # tests (add -m "not slow" while iterating)
+uv run pyright               # strict type check
+uv run ruff check . && uv run ruff format --check .
 ```
 
 Works on Windows, macOS and Linux (all files are read with `encoding="utf-8"`).
@@ -311,7 +326,7 @@ log line `cache hit` plus `CacheInfo(hits=1, …)` show it.
 The parsed tree of the first query (`parse(...)`):
 
 ```python
-And(And(And(Term('python'), Or(Term('async'), Term('await'))), Not(Term('java'))), Phrase(('event', 'loop')))
+And(And(And(Term("python"), Or(Term("async"), Term("await"))), Not(Term("java"))), Phrase(("event", "loop")))
 ```
 
 ### The three ranking sanity checks (`uv run python scripts/sanity_lab03.py index.bin`)
@@ -377,3 +392,114 @@ a corpus where the best answer is often the longest page, `b = 0.75` is too
 strong; tuning `b` (and weighting titles) is the obvious next experiment.
 `unicode normalization NFC` returns only 2 documents because query terms are
 ANDed, so P@5 ≤ 0.4.
+
+---
+
+## Lab 4 — Make it a real tool
+
+**Goal:** an installable, typed, tested command-line tool with CI.
+
+### Typing — pyright strict, 0 errors
+
+`[tool.pyright] typeCheckingMode = "strict"` over `src/` **and** `tests/`
+(`uv run pyright` → `0 errors, 0 warnings`). `scripts/` (benchmarks) is not
+part of the package and is not type-checked.
+
+* `Scorer` is a `typing.Protocol` (`__call__(term, posting, index, /) -> float`
+  plus `__hash__`, because scorers are part of the cache key). `TfIdf` and
+  `BM25` do not inherit from it; pyright checks them structurally where they
+  are put into `SCORERS: dict[ScorerName, Scorer]`.
+* Generators return `Iterator[...]` (`iter_documents`, `tokenize`, `Node.terms`);
+  functions that only loop accept `Iterable[...]` (`build_index`, `compute_stats`).
+* `Literal` for string options: `Engine = Literal["merge", "set"]`,
+  `Format = Literal["pickle", "json", "binary"]`, `type ScorerName = Literal["bm25", "tfidf"]`.
+* PEP 695 generics: `def timed[**P, R](fn: Callable[P, R]) -> Callable[P, R]`
+  keeps the exact signature of every decorated function.
+* Escape hatches, each commented: one `# pyright: ignore[reportPrivateUsage]`
+  (`functools` has no public name for the `CacheInfo` type) and one in a test
+  that passes a `list` to `lru_cache` *on purpose* to show the `TypeError`.
+
+### Tests — 78 pytest tests, 6 Hypothesis properties
+
+| File | What |
+|---|---|
+| `tests/conftest.py` | fixtures: the committed 6-document corpus (`tests/corpus/`), a **session-scoped** index (built once, read-only), a function-scoped `fresh_index` for tests that close it, a saved `index_file` |
+| `test_tokenize.py` | the tokenizer policy as a 15-row `@pytest.mark.parametrize` table (case, `ß`, Cyrillic, CJK, combining accent, apostrophes, hyphens, digits, underscores) |
+| `test_index.py` | build, postings sorted, titles, merges, both engines, round trip 3 formats × positions on/off, bad encoding logged, JSON-lines |
+| `test_ranking.py` | `Index` as a Mapping, `open_index` releases on exception, parser **tree equality** (`parse("a OR b c") == Or(Term("a"), And(Term("b"), Term("c")))`), bad queries, phrases, the three BM25 sanity checks, cache hit, `@timed` + `wraps`, snippets |
+| `test_cli.py` | `typer.testing.CliRunner`: help, version, index→search table, `--json` lines, stats, nonzero exit + one line on missing/corrupt index and bad query, `-vv` logs on stderr while stdout stays pure JSON |
+| `test_properties.py` | **Hypothesis**: merge == set operations (oracle); postings always sorted and `Σtf = Σdoc_length` (invariant); `load(save(ix)) == ix` for every format (round trip, marked `slow` — it writes files for every example); no empty tokens; `tokenize` is idempotent; random query trees evaluate exactly like set algebra, under both engines |
+
+`uv run pytest -m "not slow"` skips the disk-heavy property while iterating.
+
+### Coverage: 83 % (`uv run pytest --cov=findex`)
+
+| Module | Cover | Not covered, on purpose |
+|---|---|---|
+| `store.py`, `tokenize.py`, `query.py`, `ranking.py`, `cli.py`, `snippets.py` | 91–99 % | defensive branches |
+| `index.py`, `search.py`, `stats.py` | 57–81 % | their old `python -m findex.…` argparse `main()`s from Labs 1–3 (kept so earlier lab instructions still work); everything they call is tested |
+| `experiments.py` | 0 % | alternative postings layouts used only by `scripts/bench_lab02.py` |
+
+### Packaging and CLI
+
+* `pyproject.toml` (PEP 621): metadata, `dependencies = [typer, rich]`, a `dev`
+  dependency group (pytest, hypothesis, pytest-cov, pyright, ruff), tool
+  configs, and `[project.scripts] findex = "findex.cli:app"`. `uv.lock` is committed.
+* `findex index | search | stats` (`src/findex/cli.py`, typer + rich): progress
+  bar while indexing, a rich table with highlighted snippets, `--json` lines
+  on stdout, `-v`/`-vv` → INFO/DEBUG.
+* **stdout is data, stderr is diagnostics.** Expected errors (missing or
+  corrupt index file, bad query, missing corpus) print one red line to stderr
+  and exit with code 1 — never a traceback.
+* **Logging** is configured once, in the CLI callback (`RichHandler` on
+  stderr). Library modules only do `log = logging.getLogger(__name__)` and use
+  lazy `%`-formatting.
+
+Verified from a clean environment:
+
+```text
+$ uv build
+Successfully built dist/findex-0.4.0.tar.gz
+Successfully built dist/findex-0.4.0-py3-none-any.whl
+$ uv tool install dist/findex-0.4.0-py3-none-any.whl     # fresh tool dir, no repo .venv
+Installed 1 executable: findex
+$ findex --version
+findex 0.4.0
+```
+
+Full corpus (no `tracemalloc` this time): `findex index data/` → 2,915
+documents, 113,484 terms in **9.5 s**, 30.5 MiB binary index; a query
+with parentheses, NOT and a phrase takes ~9 ms.
+
+```text
+$ findex search index.bin 'python (async OR await) NOT java "event loop"' -k 3
+          python (async OR await) NOT java "event loop"  ·  bm25  ·  8.7 ms
+┏━━━┳━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ # ┃  score ┃ document                                                                 ┃
+┡━━━╇━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩
+│ 1 │ 27.794 │ A conceptual overview of asyncio                                         │
+│   │        │ cpython/howto/a-conceptual-overview-of-asyncio.rst                       │
+│   │        │ …I sure hope no one hogs the event loop...") async def main(): …         │
+├───┼────────┼──────────────────────────────────────────────────────────────────────────┤
+│ 2 │ 27.350 │ Developing with asyncio                                                  │
+│   │        │ cpython/library/asyncio-dev.rst                                          │
+│   │        │ …While a Task is running in the event loop, no other Tasks can run…      │
+├───┼────────┼──────────────────────────────────────────────────────────────────────────┤
+│ 3 │ 26.952 │ Using async and await                                                    │
+│   │        │ flask/async-await.rst                                                    │
+│   │        │ …This allows views to be defined with ``async def`` and use ``await``…   │
+└───┴────────┴──────────────────────────────────────────────────────────────────────────┘
+```
+
+### CI and release
+
+`.github/workflows/ci.yml` runs on every push and PR, on **Ubuntu and
+Windows × Python 3.12 and 3.13**: `uv sync --locked`, `ruff check`,
+`ruff format --check`, `pyright`, `pytest --cov`; then builds the wheel and
+runs `uvx --from dist/findex-*.whl findex --help` — installing from the wheel
+in an isolated environment. The `v0.4.0` GitHub Release has the wheel attached:
+
+```bash
+uv tool install https://github.com/4161547-cmyk/findex/releases/download/v0.4.0/findex-0.4.0-py3-none-any.whl
+findex --help
+```

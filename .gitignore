@@ -14,3 +14,7 @@ data/
 *.bin
 *.pkl
 *.idx
+.coverage
+.hypothesis/
+.pytest_cache/
+.ruff_cache/
