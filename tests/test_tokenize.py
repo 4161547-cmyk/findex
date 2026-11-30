@@ -1,64 +1,41 @@
-"""Tokenizer checks. Plain asserts for Lab 1 (pytest also collects them)."""
+"""Tokenizer: the documented policy as a parametrized table."""
 
 import inspect
 
+import pytest
+
 from findex.corpus import iter_documents
-from findex.tokenize import tokenize
+from findex.tokenize import tokenize, tokenize_with_offsets
 
 
-def toks(text: str) -> list[str]:
-    return list(tokenize(text))
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("Python PYTHON python", ["python"] * 3, id="mixed-case"),
+        pytest.param("Straße STRASSE", ["strasse", "strasse"], id="casefold-not-lower"),
+        pytest.param("Привіт, Світе! Їжак і ґанок.", ["привіт", "світе", "їжак", "і", "ґанок"], id="cyrillic"),
+        pytest.param("café", ["café"], id="combining-accent"),
+        pytest.param("café", ["café"], id="precomposed-accent"),
+        pytest.param("Hello, world! (yes); no?", ["hello", "world", "yes", "no"], id="punctuation"),
+        pytest.param("", [], id="empty"),
+        pytest.param("   \n\t ", [], id="whitespace"),
+        pytest.param("Don't stop", ["don't", "stop"], id="apostrophe"),
+        pytest.param("п'ять п’ять пʼять", ["п'ять"] * 3, id="ukrainian-apostrophes"),
+        pytest.param("'quoted'", ["quoted"], id="quotes-are-not-apostrophes"),
+        pytest.param("event-loop", ["event", "loop"], id="hyphen-splits"),
+        pytest.param("Python 3.13 utf8", ["python", "3", "13", "utf8"], id="digits"),
+        pytest.param("__init__ async_generator ____", ["__init__", "async_generator"], id="underscores"),
+        pytest.param("東京 タワー", ["東京", "タワー"], id="cjk"),
+    ],
+)
+def test_tokenize(text: str, expected: list[str]) -> None:
+    assert list(tokenize(text)) == expected
 
 
-def test_mixed_case():
-    assert toks("Python PYTHON python") == ["python", "python", "python"]
+def test_offsets_point_into_normalized_text() -> None:
+    assert list(tokenize_with_offsets("ab Cd")) == [(0, "ab"), (3, "cd")]
 
 
-def test_casefold_not_lower():
-    assert toks("Straße STRASSE") == ["strasse", "strasse"]
-
-
-def test_cyrillic():
-    assert toks("Привіт, Світе! Їжак і ґанок.") == ["привіт", "світе", "їжак", "і", "ґанок"]
-
-
-def test_combining_accent_equals_precomposed():
-    assert toks("café") == toks("café") == ["café"]
-
-
-def test_punctuation_is_dropped():
-    assert toks("Hello, world! (yes); no?") == ["hello", "world", "yes", "no"]
-
-
-def test_empty_and_whitespace():
-    assert toks("") == []
-    assert toks("   \n\t ") == []
-
-
-def test_apostrophes():
-    assert toks("Don't stop") == ["don't", "stop"]
-    # Ukrainian apostrophe variants all become the same token
-    assert toks("п'ять п’ять пʼять") == ["п'ять", "п'ять", "п'ять"]
-    # quotes around a word are not part of it
-    assert toks("'quoted'") == ["quoted"]
-
-
-def test_hyphens_split():
-    assert toks("event-loop") == ["event", "loop"]
-
-
-def test_digits_and_underscores():
-    assert toks("Python 3.13 utf8") == ["python", "3", "13", "utf8"]
-    assert toks("__init__ async_generator ____") == ["__init__", "async_generator"]
-
-
-def test_generators_are_lazy():
+def test_generators_are_lazy() -> None:
     assert inspect.isgeneratorfunction(tokenize)
     assert inspect.isgeneratorfunction(iter_documents)
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-    print("all tokenizer checks passed")
