@@ -1,4 +1,4 @@
-"""Save and load the index in three formats.
+"""Save and load the index in three formats, and ``open_index`` as a context manager.
 
 * ``pickle`` - one call, fast, handles any object graph.
   SECURITY: ``pickle.load`` executes code chosen by whoever wrote the file
@@ -18,18 +18,22 @@ import pickle
 import struct
 import sys
 from array import array
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from findex.index import InvertedIndex
-from findex.models import ArrayPostings, DocMeta, Posting
+from findex.index import Index
+from findex.models import DocMeta, Posting
+from findex.timing import timed
 
 Format = Literal["pickle", "json", "binary"]
 FORMATS: tuple[Format, ...] = ("pickle", "json", "binary")
 MAGIC = b"FIDX\x01"
 
 
-def save(index: InvertedIndex, path: Path, fmt: Format = "pickle") -> None:
+@timed
+def save(index: Index, path: Path, fmt: Format = "pickle") -> None:
     if fmt == "pickle":
         with path.open("wb") as f:
             pickle.dump(index, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -39,7 +43,8 @@ def save(index: InvertedIndex, path: Path, fmt: Format = "pickle") -> None:
         _save_binary(index, path)
 
 
-def load(path: Path) -> InvertedIndex:
+@timed
+def load(path: Path) -> Index:
     """Load an index file; the format is detected from the first bytes."""
     with path.open("rb") as f:
         head = f.read(len(MAGIC))
@@ -50,81 +55,101 @@ def load(path: Path) -> InvertedIndex:
     # Only ever call this on index files you created yourself (see module docstring).
     with path.open("rb") as f:
         obj = pickle.load(f)
-    if not isinstance(obj, InvertedIndex):
+    if not isinstance(obj, Index):
         raise TypeError(f"{path} does not contain a findex index")
     return obj
+
+
+@contextmanager
+def open_index(path: Path) -> Iterator[Index]:
+    """``with open_index(p) as ix:`` - load, and always release, even on an exception.
+
+    Everything before ``yield`` is ``__enter__``; the ``finally`` is ``__exit__``.
+    """
+    index = load(path)
+    try:
+        yield index
+    finally:
+        index.close()
+
+
+# ---------------------------------------------------------------- shared helpers
+
+
+def _columns(plist: list[Posting]) -> tuple[list[int], list[int], list[list[int]]]:
+    return [p.doc_id for p in plist], [p.tf for p in plist], [list(p.positions) for p in plist]
+
+
+def _header(index: Index) -> dict[str, Any]:
+    return {
+        "has_positions": index.has_positions,
+        "root": index.root,
+        "doc_lengths": list(index.doc_lengths.items()),
+        "doc_meta": [[i, m.path, m.title] for i, m in index.doc_meta.items()],
+    }
+
+
+def _from_header(header: dict[str, Any], postings: dict[str, list[Posting]]) -> Index:
+    return Index(
+        postings,
+        {int(i): n for i, n in header["doc_lengths"]},
+        {int(i): DocMeta(p, t) for i, p, t in header["doc_meta"]},
+        has_positions=header["has_positions"],
+        root=header.get("root"),
+    )
 
 
 # ---------------------------------------------------------------- json
 
 
-def _columns(plist: Any) -> tuple[list[int], list[int], list[list[int]]]:
-    if isinstance(plist, ArrayPostings):
-        return plist.doc_ids.tolist(), plist.tfs.tolist(), []
-    return [p.doc_id for p in plist], [p.tf for p in plist], [list(p.positions) for p in plist]
-
-
-def _save_json(index: InvertedIndex, path: Path) -> None:
-    data = {
-        "has_positions": index.has_positions,
-        "doc_lengths": list(index.doc_lengths.items()),
-        "doc_meta": [[i, m.path, m.title] for i, m in index.doc_meta.items()],
-        "postings": {t: _columns(pl) if index.has_positions else _columns(pl)[:2] for t, pl in index.postings.items()},
-    }
+def _save_json(index: Index, path: Path) -> None:
+    data = _header(index)
+    data["postings"] = {t: _columns(pl) if index.has_positions else _columns(pl)[:2] for t, pl in index.items()}
     with path.open("w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
 
 
-def _load_json(path: Path) -> InvertedIndex:
+def _load_json(path: Path) -> Index:
     with path.open(encoding="utf-8") as f:
         data = json.load(f)
-    index = InvertedIndex(has_positions=data["has_positions"])
-    index.doc_lengths = {int(i): n for i, n in data["doc_lengths"]}
-    index.doc_meta = {int(i): DocMeta(p, t) for i, p, t in data["doc_meta"]}
+    postings: dict[str, list[Posting]] = {}
     for term, cols in data["postings"].items():
-        if index.has_positions:
+        if data["has_positions"]:
             ids, tfs, pos = cols
-            index.postings[term] = [Posting(d, f, tuple(p)) for d, f, p in zip(ids, tfs, pos, strict=True)]
+            postings[term] = [Posting(d, f, tuple(p)) for d, f, p in zip(ids, tfs, pos, strict=True)]
         else:
             ids, tfs = cols
-            index.postings[term] = [Posting(d, f) for d, f in zip(ids, tfs, strict=True)]
-    return index
+            postings[term] = [Posting(d, f) for d, f in zip(ids, tfs, strict=True)]
+    return _from_header(data, postings)
 
 
 # ---------------------------------------------------------------- binary
 
 
-def _save_binary(index: InvertedIndex, path: Path) -> None:
+def _save_binary(index: Index, path: Path) -> None:
     terms: dict[str, list[int]] = {}
     chunks: list[bytes] = []
     offset = 0
-    for term, plist in index.postings.items():
+    for term, plist in index.items():
         ids, tfs, pos = _columns(plist)
         flat = array("I", (p for ps in pos for p in ps)) if index.has_positions else array("I")
         blob = array("I", ids).tobytes() + array("I", tfs).tobytes() + flat.tobytes()
         terms[term] = [offset, len(ids), len(flat)]
         chunks.append(blob)
         offset += len(blob)
-    header = json.dumps(
-        {
-            "byteorder": sys.byteorder,
-            "has_positions": index.has_positions,
-            "doc_lengths": list(index.doc_lengths.items()),
-            "doc_meta": [[i, m.path, m.title] for i, m in index.doc_meta.items()],
-            "terms": terms,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    header = _header(index)
+    header["byteorder"] = sys.byteorder
+    header["terms"] = terms
+    raw_header = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     with path.open("wb") as f:
         f.write(MAGIC)
-        f.write(struct.pack("<Q", len(header)))
-        f.write(header)
+        f.write(struct.pack("<Q", len(raw_header)))
+        f.write(raw_header)
         for blob in chunks:
             f.write(blob)
 
 
-def _load_binary(path: Path) -> InvertedIndex:
+def _load_binary(path: Path) -> Index:
     raw = path.read_bytes()
     pos = len(MAGIC)
     (hlen,) = struct.unpack_from("<Q", raw, pos)
@@ -140,9 +165,7 @@ def _load_binary(path: Path) -> InvertedIndex:
             a.byteswap()
         return a
 
-    index = InvertedIndex(has_positions=header["has_positions"])
-    index.doc_lengths = {int(i): n for i, n in header["doc_lengths"]}
-    index.doc_meta = {int(i): DocMeta(p, t) for i, p, t in header["doc_meta"]}
+    postings: dict[str, list[Posting]] = {}
     for term, (off, n, npos) in header["terms"].items():
         ids = ints(off, n)
         tfs = ints(off + 4 * n, n)
@@ -153,7 +176,7 @@ def _load_binary(path: Path) -> InvertedIndex:
             for d, f in zip(ids, tfs, strict=True):
                 plist.append(Posting(d, f, tuple(flat[k : k + f])))
                 k += f
-            index.postings[term] = plist
+            postings[term] = plist
         else:
-            index.postings[term] = [Posting(d, f) for d, f in zip(ids, tfs, strict=True)]
-    return index
+            postings[term] = [Posting(d, f) for d, f in zip(ids, tfs, strict=True)]
+    return _from_header(header, postings)

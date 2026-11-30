@@ -1,4 +1,4 @@
-"""Build the inverted index in one streaming pass.
+"""The inverted index as a Python object, and its one-pass builder.
 
 python -m findex.index data/ --out index.bin [--positions] [--format pickle|json|binary] [--limit N]
 """
@@ -6,45 +6,120 @@ python -m findex.index data/ --out index.bin [--positions] [--format pickle|json
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 import logging
 import re
 import time
 import tracemalloc
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Any, Literal
 
 from findex.corpus import Document, iter_documents
-from findex.models import ArrayPostings, DocMeta, FatPosting, Posting
+from findex.models import DocMeta, Posting
+from findex.timing import timed
 from findex.tokenize import tokenize
 
-Kind = Literal["dataclass", "slots", "array"]
+log = logging.getLogger(__name__)
+
+
+class Index(Mapping[str, list[Posting]]):
+    """term -> postings list sorted by doc_id.
+
+    Inheriting ``collections.abc.Mapping`` means implementing ``__getitem__``,
+    ``__len__`` and ``__iter__``; ``keys()``, ``items()``, ``get()``, ``==`` and
+    ``in`` come for free. ``__contains__`` is overridden only because a direct
+    dict lookup is faster than Mapping's try/except around ``__getitem__``.
+    """
+
+    def __init__(
+        self,
+        postings: dict[str, list[Posting]],
+        doc_lengths: dict[int, int],
+        doc_meta: dict[int, DocMeta],
+        *,
+        has_positions: bool = False,
+        root: str | None = None,
+    ) -> None:
+        self._postings = postings
+        self._doc_lengths = doc_lengths
+        self._doc_meta = doc_meta
+        self.has_positions = has_positions
+        self.root = root  # corpus directory, used to read text for snippets
+
+    # ---- the Mapping protocol -------------------------------------------------
+    def __getitem__(self, term: str) -> list[Posting]:
+        return self._postings[term]  # KeyError if absent, as a Mapping must
+
+    def __len__(self) -> int:
+        return len(self._postings)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._postings)
+
+    def __contains__(self, term: object) -> bool:
+        return term in self._postings
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(terms={len(self):_}, docs={self.num_docs:_}, "
+            f"positions={self.has_positions}, root={self.root!r})"
+        )
+
+    # Pickle only the data; a cached_property value is recomputed after loading.
+    def __getstate__(self) -> dict[str, object]:
+        state = self.__dict__.copy()
+        state.pop("avg_doc_length", None)
+        return state
+
+    # ---- derived attributes ---------------------------------------------------
+    @property
+    def num_docs(self) -> int:
+        return len(self._doc_lengths)
+
+    @functools.cached_property
+    def avg_doc_length(self) -> float:
+        """Computed once per index (BM25 needs it for every scored posting)."""
+        return sum(self._doc_lengths.values()) / self.num_docs if self.num_docs else 0.0
+
+    @property
+    def doc_lengths(self) -> Mapping[int, int]:
+        return self._doc_lengths
+
+    @property
+    def doc_meta(self) -> Mapping[int, DocMeta]:
+        return self._doc_meta
+
+    def doc_length(self, doc_id: int) -> int:
+        return self._doc_lengths[doc_id]
+
+    def meta(self, doc_id: int) -> DocMeta:
+        return self._doc_meta[doc_id]
+
+    def df(self, term: str) -> int:
+        """Document frequency: in how many documents *term* occurs (0 if never)."""
+        plist = self._postings.get(term)
+        return len(plist) if plist is not None else 0
+
+    def doc_ids(self, term: str) -> list[int]:
+        """Sorted doc_ids of *term* ([] if absent)."""
+        return [p.doc_id for p in self._postings.get(term, ())]
+
+    def all_doc_ids(self) -> list[int]:
+        return sorted(self._doc_lengths)
+
+    def close(self) -> None:
+        """Release the data. With an mmap-backed index this would close the file."""
+        self._postings = {}
+        self._doc_lengths = {}
+        self._doc_meta = {}
+        self.__dict__.pop("avg_doc_length", None)
+
+
+# ---------------------------------------------------------------- titles
 
 _MARKUP_LINE = re.compile(r"^[\W_]*$")  # rst underlines, blank lines, "----", "***"
-
-
-@dataclass
-class InvertedIndex:
-    """Lab 2 index: plain dictionaries (Lab 3 turns this into a real class)."""
-
-    postings: dict[str, Any] = field(default_factory=dict)  # term -> sorted postings
-    doc_lengths: dict[int, int] = field(default_factory=dict)  # doc_id -> number of tokens
-    doc_meta: dict[int, DocMeta] = field(default_factory=dict)  # doc_id -> path/title
-    has_positions: bool = False
-
-    def doc_ids(self, term: str) -> Sequence[int]:
-        """Sorted doc_ids of *term*, whatever the postings representation."""
-        plist = self.postings.get(term)
-        if plist is None:
-            return []
-        if isinstance(plist, ArrayPostings):
-            return plist.doc_ids
-        return [p.doc_id for p in plist]
-
-
 _RST_UNDERLINE = re.compile(r"^([=\-~^*#+\"'`])\1{2,}\s*$")
 _RST_ROLE = re.compile(r":[\w:-]+:`[!~]?([^`<]*?)\s*(?:<[^>]*>)?`")
 _MD_ANCHOR = re.compile(r"\s*\{\s*#[^}]*\}\s*$")  # FastAPI docs: "Title { #anchor }"
@@ -78,18 +153,20 @@ def title_of(text: str, path: str) -> str:
     return path
 
 
-def build_index(docs: Iterable[Document], *, positions: bool = False, kind: Kind = "slots") -> InvertedIndex:
+# ---------------------------------------------------------------- build
+
+
+@timed
+def build_index(docs: Iterable[Document], *, positions: bool = False, root: str | None = None) -> Index:
     """One pass over the (lazy) document stream.
 
-    Per document we keep only that document's term counts, then flush them into
-    the postings. doc_ids arrive in increasing order, so every postings list is
-    sorted by doc_id without an explicit sort.
+    Per document we keep only that document's term counts (or positions), then
+    flush them into the postings. doc_ids arrive in increasing order, so every
+    postings list is sorted by doc_id without an explicit sort.
     """
-    if positions and kind != "slots":
-        raise ValueError("positions are only supported with kind='slots'")
-    postings: defaultdict[str, Any] = defaultdict(ArrayPostings if kind == "array" else list)
-    index = InvertedIndex(has_positions=positions)
-    make = FatPosting if kind == "dataclass" else Posting
+    postings: defaultdict[str, list[Posting]] = defaultdict(list)
+    doc_lengths: dict[int, int] = {}
+    doc_meta: dict[int, DocMeta] = {}
 
     for doc in docs:
         n_tokens = 0
@@ -103,15 +180,12 @@ def build_index(docs: Iterable[Document], *, positions: bool = False, kind: Kind
             counts = Counter(tokenize(doc.text))
             n_tokens = counts.total()
             for term, tf in counts.items():
-                if kind == "array":
-                    postings[term].append(doc.doc_id, tf)
-                else:
-                    postings[term].append(make(doc.doc_id, tf))
-        index.doc_lengths[doc.doc_id] = n_tokens
-        index.doc_meta[doc.doc_id] = DocMeta(doc.path, title_of(doc.text, doc.path))
+                postings[term].append(Posting(doc.doc_id, tf))
+        doc_lengths[doc.doc_id] = n_tokens
+        doc_meta[doc.doc_id] = DocMeta(doc.path, title_of(doc.text, doc.path))
 
-    index.postings = dict(postings)  # freeze: no more auto-creation of keys on lookup
-    return index
+    # dict(...) freezes the defaultdict: a lookup of an unknown term must not create it
+    return Index(dict(postings), doc_lengths, doc_meta, has_positions=positions, root=root)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -123,8 +197,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--positions", action="store_true", help="also store token positions")
     parser.add_argument("--format", choices=store.FORMATS, default="pickle")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("-v", "--verbose", action="store_true", help="log timings")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
+    )
 
     docs = iter_documents(args.root)
     if args.limit is not None:
@@ -132,7 +209,7 @@ def main(argv: list[str] | None = None) -> None:
 
     tracemalloc.start()
     t0 = time.perf_counter()
-    index = build_index(docs, positions=args.positions)
+    index = build_index(docs, positions=args.positions, root=str(args.root.resolve()))
     t_build = time.perf_counter() - t0
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -141,9 +218,8 @@ def main(argv: list[str] | None = None) -> None:
     store.save(index, args.out, args.format)
     t_save = time.perf_counter() - t0
 
-    print(f"documents:   {len(index.doc_lengths):,}")
-    print(f"terms:       {len(index.postings):,}")
-    print(f"postings:    {sum(len(p) for p in index.postings.values()):,}")
+    print(repr(index))
+    print(f"postings:    {sum(len(p) for p in index.values()):,}")
     print(f"build:       {t_build:.2f} s (peak memory {peak / 2**20:.1f} MiB)")
     print(f"save:        {t_save:.2f} s -> {args.out} ({args.out.stat().st_size / 2**20:.1f} MiB, {args.format})")
 
