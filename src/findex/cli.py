@@ -168,6 +168,94 @@ def index_cmd(
     )
 
 
+@app.command("crawl")
+def crawl_cmd(
+    seeds: Annotated[list[str], typer.Argument(help="Start URL(s).")],
+    max_pages: Annotated[int, typer.Option(min=1, help="Stop after this many HTML pages.")] = 500,
+    concurrency: Annotated[int, typer.Option(min=1, help="Requests in flight, all hosts together.")] = 10,
+    per_host: Annotated[int, typer.Option(min=1, help="Requests in flight to one host.")] = 2,
+    delay: Annotated[float, typer.Option(min=0, help="Minimum seconds between requests to one host.")] = 0.5,
+    out: Annotated[Path, typer.Option("--out", "-o", help="JSON-lines output.")] = Path("data/crawl.jsonl"),
+    log_file: Annotated[Path, typer.Option("--log", help="Per-URL status log.")] = Path("crawl.log"),
+    allow_domain: Annotated[
+        list[str] | None, typer.Option(help="Hosts to stay on (default: the seeds' hosts).")
+    ] = None,
+    timeout: Annotated[float, typer.Option(min=0.1, help="Seconds per request attempt.")] = 10.0,
+    debug_loop: Annotated[bool, typer.Option(help="asyncio debug mode: report anything blocking >100 ms.")] = False,
+) -> None:
+    """Crawl politely from SEEDS and stream pages to a JSON-lines file for `findex index`."""
+    import asyncio
+
+    from rich.live import Live
+
+    from findex.crawler import USER_AGENT, CrawlStats, FetchResult, crawl
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = logging.FileHandler(log_file, mode="w", encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    url_log = logging.getLogger("findex.crawl.log")
+    for name in ("findex.crawl.log", "findex.crawler", "asyncio"):
+        logging.getLogger(name).addHandler(file_handler)
+    url_log.setLevel(logging.INFO)
+    logging.getLogger("findex.crawler").setLevel(logging.INFO)
+    url_log.propagate = False  # per-URL lines and retries go to the file only; the screen shows the live table
+    logging.getLogger("findex.crawler").propagate = False
+
+    def log_fetch(r: FetchResult) -> None:
+        url_log.info(
+            "status=%s bytes=%d ms=%.0f attempts=%d url=%s%s",
+            r.status if r.status is not None else "-",
+            r.bytes,
+            r.elapsed * 1000,
+            r.attempts,
+            r.url,
+            f" error={r.error!r}" if r.error else "",
+        )
+
+    stats = CrawlStats()
+
+    def render() -> Table:
+        t = Table(title=f"crawling {', '.join(seeds)}", show_header=False, min_width=48)
+        t.add_row("pages", f"[bold]{stats.pages}[/] / {max_pages}")
+        t.add_row("pages / s", f"{stats.pages_per_second:.1f}")
+        t.add_row("in flight", str(stats.in_flight))
+        t.add_row("queue", str(stats.queued))
+        t.add_row("errors", f"[red]{stats.errors}[/]" if stats.errors else "0")
+        t.add_row("robots.txt skips", str(stats.skipped_robots))
+        t.add_row("elapsed", f"{stats.elapsed:.1f} s")
+        return t
+
+    async def run() -> None:
+        if debug_loop:
+            asyncio.get_running_loop().slow_callback_duration = 0.1
+        stats.started = time.perf_counter()
+        with out.open("w", encoding="utf-8") as f, Live(get_renderable=render, console=err, refresh_per_second=4):
+            async for page in crawl(
+                seeds,
+                max_pages=max_pages,
+                concurrency=concurrency,
+                per_host=per_host,
+                min_delay=delay,
+                allowed_domains=allow_domain,
+                user_agent=USER_AGENT,
+                timeout=timeout,
+                stats=stats,
+                on_fetch=log_fetch,
+            ):
+                f.write(json.dumps(page.to_json(), ensure_ascii=False) + "\n")  # streamed, never all in RAM
+
+    try:
+        asyncio.run(run(), debug=debug_loop)
+    except KeyboardInterrupt:
+        err.print("[yellow]interrupted[/] - pages so far are in the output file")
+    finally:
+        file_handler.close()
+    err.print(
+        f"[green]crawled[/] {stats.pages} pages ({stats.requests} requests, {stats.errors} errors) "
+        f"in {stats.elapsed:.1f} s -> {out}; log: {log_file}"
+    )
+
+
 @app.command("search")
 def search_cmd(
     index_path: Annotated[Path, typer.Argument(metavar="INDEX", help="Index file built by `findex index`.")],

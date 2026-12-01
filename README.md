@@ -677,3 +677,116 @@ was fine; the server was the bottleneck.)
 
 **Default:** `--executor processes` wins on this machine, so it is the default
 of `findex index`.
+
+---
+
+## Lab 6 — The async crawler
+
+**Goal:** a polite, fast crawler that feeds new documents into the corpus —
+one thread, many requests in flight.
+
+### What is where
+
+| Module | What it does |
+|---|---|
+| `crawler/fetch.py` | `fetch(client, url)` — `asyncio.timeout` per attempt; retries **only** 429, 5xx, timeouts and connection errors, at most 3 times, with exponential backoff + jitter (`min(cap, 0.5·2ⁿ) + U(0, 0.5)`); `Retry-After` (seconds or HTTP date, capped at 60 s) replaces the backoff; other 4xx and redirect loops are final. Returns `FetchResult(status, bytes, elapsed, attempts, error)`. |
+| `crawler/robots.py` | `RobotsCache` — one `robots.txt` request per host (an `asyncio.Lock` per host so 20 workers arriving at once fetch it once), `allowed(url)`, `crawl_delay(url)`. 4xx → no rules; 5xx/network error → the whole site is off limits. |
+| `crawler/urls.py` | `canonicalize`: lower-case scheme/host, default port dropped, `#fragment` dropped, `//` collapsed, `/index.html` and trailing `/` normalized, query parameters sorted. |
+| `crawler/crawl.py` | `crawl(seeds, ...) -> AsyncGenerator[Page]`: `asyncio.Queue` frontier + `seen` set, `concurrency` workers in a `TaskGroup`, a global `Semaphore`, a `Semaphore` per host, a minimum delay per host (or the site's `Crawl-delay`, if larger), domain allowlist, selectolax for title/text/links. At `max_pages` the workers are cancelled and the client closed; leaving the `async for` early does the same. |
+| `findex crawl SEED --max-pages 500 --concurrency 10 --per-host 2 --delay 0.5 --out data/crawl.jsonl` | streams one JSON line per page as it arrives, a `rich` live panel (pages, pages/s, in flight, queue, errors, robots skips), `crawl.log` with one line per URL |
+| `tests/test_crawler.py` | 23 tests on `httpx.MockTransport`, no network: retries, `Retry-After`, no retry on 404, timeout, redirect loop, robots, canonicalization, no duplicate fetches, `max_pages`, clean early exit, crawl → index → snippets |
+| `scripts/mirror_site.py` | a local mirror of the corpus as a website, with latency, transient 503s, a 429 and a redirect loop |
+
+**User-Agent:** `findex-crawler/0.6 (student search-engine project; +https://github.com/4161547-cmyk/findex)`.
+
+**Where I may crawl.** (1) The benchmark runs against `scripts/mirror_site.py`
+— a mirror of this repository's own corpus that I run on `127.0.0.1`, so 20
+concurrent requests hurt nobody. (2) The live demo crawls
+`https://docs.python.org/3/` — public documentation of the Python Software
+Foundation; the crawler fetches and obeys its `robots.txt` at runtime, sends
+the User-Agent above, and keeps the polite defaults (2 requests in flight,
+≥ 0.5 s between requests, at most 500 pages).
+
+Crawled pages become an ordinary corpus: `iter_documents` reads the JSON-lines
+file (one record per line; it now also keeps the page's `url`, `title` and the
+line's byte offset, so snippets and the document view can re-read the text), and
+indexing happens afterwards, **outside** the event loop:
+
+```bash
+findex crawl https://docs.python.org/3/ --max-pages 300 --out data/crawl.jsonl
+findex index data/crawl.jsonl -o crawl.bin
+findex search crawl.bin "event loop"
+```
+
+### Benchmark
+
+`uv run python scripts/bench_lab06.py data/ --max-pages 300` — same seed, same
+budget of 300 pages, mirror with 50 ms latency per response and 2 % transient
+503s; each row in a fresh process. Machine as in Lab 5.
+
+| Concurrency | Per host | Delay (s) | Pages | Wall (s) | Pages/s | Errors | Peak RSS (MiB) |
+|---|---|---|---|---|---|---|---|
+| 1 (sequential) | 1 | 0 | 300 | 35.7 | 8.4 | 1 | 46 |
+| 5 | 5 | 0 | 300 | 6.9 | 43.5 | 1 | 46 |
+| 20 | 20 | 0 | 300 | 1.7 | **175.3** | 1 | 48 |
+| 20 | 2 | 0 | 300 | 16.1 | 18.6 | 1 | 47 |
+| 20 | 2 | 0.5 | 300 | 150.5 | 2.0 | 1 | 46 |
+
+(The one error is the redirect loop; the 503s and the 429 were retried and
+succeeded.)
+
+### Why 20 coroutines in one thread beat Lab 5's approach here
+
+Crawling is almost all **waiting**: ~50 ms for the server, then ~1–5 ms of
+parsing. At concurrency 1 the CPU idles 90 % of the time. With 20 coroutines,
+every time one `await`s a socket the event loop switches to another whose
+response has arrived, so 20 waits overlap and throughput grows 21×, on one
+core, with 2 MiB more memory. Lab 5's indexer was the opposite workload —
+pure CPU, no waiting — so there was nothing to overlap and threads only added
+GIL contention. Same lesson twice: concurrency helps when you wait; only
+parallel cores help when you compute. Compared with threads, coroutines are
+also cheap: 20 tasks cost a few KB each, not a thread stack each, and there is
+no preemption, so `stats.pages += 1` between two `await`s cannot race.
+
+### What the per-host limit costs, and why it stays
+
+On one host, `--per-host 2` caps the crawl at 2 requests in flight no matter
+how big `--concurrency` is: 175 → 18.6 pages/s. Adding the 0.5 s delay caps it
+at 2 requests per second: 2.0 pages/s, a 300-page crawl takes 2.5 minutes. That
+is the price of not being a denial-of-service attack on someone else's server.
+`--concurrency` still matters with several hosts (each gets its own 2 slots);
+for my own mirror, raising `--per-host` is legitimate.
+
+### Where the loop would stop if I indexed inside a coroutine
+
+`scripts/blocking_lab06.py` runs the same 150-page crawl in asyncio debug mode
+(`slow_callback_duration = 0.1 s`) twice — once only writing pages out, once
+also tokenizing each page inside the `async for` body:
+
+```text
+write pages only           150 pages in   1.1 s, loop blocked >100 ms: 0 times
+tokenize inside the loop   150 pages in   1.7 s, loop blocked >100 ms: 1 times
+    asyncio: Executing <Task pending name='Task-6' coro=<run() ...> ... took 0.141 seconds
+```
+
+While the consumer coroutine tokenizes, no other task runs: 20 responses sit
+in their sockets unread, the per-host delays stretch, and the crawl is 55 %
+slower (1.1 → 1.7 s; one step froze the loop for 141 ms). `findex crawl` therefore only writes JSON lines in the loop (and
+`--debug-loop` reports nothing over 100 ms); `findex index` runs afterwards.
+If indexing *had* to happen during the crawl, it would go to a
+`ProcessPoolExecutor` via `loop.run_in_executor`, so the loop only awaits a future.
+
+### One handled failure, from `crawl.log`
+
+```text
+INFO findex.crawler.fetch retry 1/3 for http://127.0.0.1:8765/doc/13 in 1.00 s (HTTP 429)
+INFO findex.crawl.log status=200 bytes=35726 ms=1219 attempts=2 url=http://127.0.0.1:8765/doc/13
+INFO findex.crawl.log status=- bytes=0 ms=339 attempts=1 url=http://127.0.0.1:8765/loop/a error='redirect loop'
+INFO findex.crawler.crawl robots.txt disallows http://127.0.0.1:8765/private/admin
+```
+
+`/doc/13` answered `429 Retry-After: 1`; the crawler waited exactly the 1 s
+the server asked for (instead of its own 0.5 s backoff) and the second
+attempt succeeded. `/loop/a` → `/loop/b` → `/loop/a` … was stopped by httpx
+after 5 redirects and recorded as a final error — never retried. `/private/`
+is in the mirror's `robots.txt` and was never requested.
