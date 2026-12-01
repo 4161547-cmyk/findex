@@ -30,9 +30,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
+import numpy.typing as npt
+
 from findex.corpus import iter_paths, read_text
 from findex.index import Index, title_of
-from findex.models import DocMeta, Posting
+from findex.models import DocMeta
 from findex.tokenize import tokenize
 
 log = logging.getLogger(__name__)
@@ -98,27 +101,35 @@ def build_partial(root: str, rel_paths: Sequence[str], start_id: int, positions:
 
 
 def merge(partials: Iterable[PartialIndex], *, positions: bool = True, root: str | None = None) -> Index:
-    """Reduce step: concatenate partial postings in doc_id order. Sequential by nature."""
-    postings: dict[str, list[Posting]] = {}
+    """Reduce step: concatenate partial postings in doc_id order. Sequential by nature.
+
+    Since Lab 8 this is a handful of ``np.concatenate`` calls over the partials'
+    ``array('I')`` buffers (zero-copy views via the buffer protocol) instead of
+    creating one ``Posting`` object per posting - the Amdahl term got much smaller.
+    """
+    parts = sorted(partials, key=lambda p: p.start_id)
+    by_term: dict[str, list[tuple[array[int], array[int], array[int]]]] = {}
+    for part in parts:
+        for term, cols in part.postings.items():  # terms in order of first appearance, like build_index
+            by_term.setdefault(term, []).append(cols)
+    terms = list(by_term)
+    counts = np.fromiter((sum(len(c[0]) for c in by_term[t]) for t in terms), np.int64, len(terms))
+    starts = np.zeros(len(terms) + 1, dtype=np.int64)
+    np.cumsum(counts, out=starts[1:])
+
+    def flat(col: int) -> npt.NDArray[np.int32]:
+        chunks = [np.frombuffer(c[col], dtype=np.uint32) for t in terms for c in by_term[t] if len(c[col])]
+        if not chunks:
+            return np.empty(0, dtype=np.int32)
+        return np.concatenate(chunks).astype(np.int32)
+
     doc_lengths: dict[int, int] = {}
     doc_meta: dict[int, DocMeta] = {}
-    for part in sorted(partials, key=lambda p: p.start_id):
-        for term, (ids, tfs, flat) in part.postings.items():
-            plist = postings.get(term)
-            if plist is None:
-                plist = postings[term] = []
-            if positions:
-                k = 0
-                for d, f in zip(ids, tfs, strict=True):
-                    plist.append(Posting(d, f, tuple(flat[k : k + f])))
-                    k += f
-            else:
-                plist.extend(map(Posting, ids, tfs))
+    for part in parts:
         for offset, (length, (path, title)) in enumerate(zip(part.doc_lengths, part.doc_meta, strict=True)):
             doc_lengths[part.start_id + offset] = length
             doc_meta[part.start_id + offset] = DocMeta(path, title)
-    # Same key order as build_index: terms in order of first appearance (postings came in doc_id order).
-    return Index(postings, doc_lengths, doc_meta, has_positions=positions, root=root)
+    return Index(terms, starts, flat(0), flat(1), flat(2) if positions else None, doc_lengths, doc_meta, root=root)
 
 
 def make_chunks(paths: Sequence[str], n_chunks: int) -> list[tuple[int, list[str]]]:

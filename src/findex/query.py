@@ -21,7 +21,9 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from findex.index import Index
+import numpy as np
+
+from findex.index import Index, IntArray
 from findex.search import ENGINES, Engine
 from findex.tokenize import tokenize
 
@@ -47,7 +49,11 @@ class Node:
         return Not(self)
 
     def evaluate(self, index: Index, engine: Engine = "merge") -> list[int]:
-        """Sorted doc_ids matching this node."""
+        """Sorted doc_ids matching this node (Lab 2-3: Python merges or sets)."""
+        raise NotImplementedError
+
+    def evaluate_array(self, index: Index) -> IntArray:
+        """The same, as a sorted ``int32`` array, with NumPy set operations (Lab 8)."""
         raise NotImplementedError
 
     def terms(self) -> Iterator[str]:
@@ -61,6 +67,9 @@ class Term(Node):
 
     def evaluate(self, index: Index, engine: Engine = "merge") -> list[int]:
         return index.doc_ids(self.term)
+
+    def evaluate_array(self, index: Index) -> IntArray:
+        return index.doc_id_array(self.term)
 
     def terms(self) -> Iterator[str]:
         yield self.term
@@ -92,6 +101,34 @@ class Phrase(Node):
                 out.append(doc_id)
         return out
 
+    def evaluate_array(self, index: Index) -> IntArray:
+        if not index.has_positions:
+            raise PositionsRequiredError("phrase queries need an index built with --positions")
+        postings = [index.arrays(w) for w in self.words]
+        if any(tp is None for tp in postings):
+            return np.empty(0, dtype=np.int32)
+        tps = [tp for tp in postings if tp is not None]
+        candidates = tps[0].doc_ids
+        for tp in tps[1:]:
+            candidates = np.intersect1d(candidates, tp.doc_ids, assume_unique=True)
+        if not len(candidates):
+            return candidates.astype(np.int32)
+        # where each posting's positions start, per word
+        starts = [np.concatenate(([0], np.cumsum(tp.tfs, dtype=np.int64))) for tp in tps]
+        keep: list[int] = []
+        for doc in candidates.tolist():
+            shifted: IntArray | None = None
+            for i, (tp, st) in enumerate(zip(tps, starts, strict=True)):
+                j = int(np.searchsorted(tp.doc_ids, doc))
+                assert tp.positions is not None
+                pos = tp.positions[int(st[j]) : int(st[j + 1])] - i  # word i at p + i  ->  p
+                shifted = pos if shifted is None else np.intersect1d(shifted, pos, assume_unique=True)
+                if not len(shifted):
+                    break
+            if shifted is not None and len(shifted):
+                keep.append(doc)
+        return np.array(keep, dtype=np.int32)
+
     def terms(self) -> Iterator[str]:
         yield from self.words
 
@@ -109,6 +146,13 @@ class And(Node):
             return ops["NOT"](self.right.evaluate(index, engine), self.left.child.evaluate(index, engine))
         return ops["AND"](self.left.evaluate(index, engine), self.right.evaluate(index, engine))
 
+    def evaluate_array(self, index: Index) -> IntArray:
+        if isinstance(self.right, Not):
+            return np.setdiff1d(self.left.evaluate_array(index), self.right.child.evaluate_array(index), True)
+        if isinstance(self.left, Not):
+            return np.setdiff1d(self.right.evaluate_array(index), self.left.child.evaluate_array(index), True)
+        return np.intersect1d(self.left.evaluate_array(index), self.right.evaluate_array(index), assume_unique=True)
+
     def terms(self) -> Iterator[str]:
         yield from self.left.terms()
         yield from self.right.terms()
@@ -122,6 +166,9 @@ class Or(Node):
     def evaluate(self, index: Index, engine: Engine = "merge") -> list[int]:
         return ENGINES[engine]["OR"](self.left.evaluate(index, engine), self.right.evaluate(index, engine))
 
+    def evaluate_array(self, index: Index) -> IntArray:
+        return np.union1d(self.left.evaluate_array(index), self.right.evaluate_array(index)).astype(np.int32)
+
     def terms(self) -> Iterator[str]:
         yield from self.left.terms()
         yield from self.right.terms()
@@ -133,6 +180,9 @@ class Not(Node):
 
     def evaluate(self, index: Index, engine: Engine = "merge") -> list[int]:
         return ENGINES[engine]["NOT"](index.all_doc_ids(), self.child.evaluate(index, engine))
+
+    def evaluate_array(self, index: Index) -> IntArray:
+        return np.setdiff1d(index.all_doc_id_array, self.child.evaluate_array(index), assume_unique=True)
 
     def terms(self) -> Iterator[str]:
         return iter(())

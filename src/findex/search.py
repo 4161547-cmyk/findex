@@ -20,6 +20,8 @@ from findex.index import Index
 from findex.tokenize import tokenize
 
 Engine = Literal["merge", "set"]
+# what a search runs on: "numpy" (Lab 8: array set operations + vectorized scoring) or a Lab 2-3 engine
+SearchEngine = Literal["numpy", "merge", "set"]
 
 
 # ------------------------------------------------------- two-pointer merges

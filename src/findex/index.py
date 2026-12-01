@@ -14,7 +14,11 @@ import time
 import tracemalloc
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+
+import numpy as np
+import numpy.typing as npt
 
 from findex.corpus import Document, iter_documents
 from findex.models import DocMeta, Posting
@@ -24,42 +28,119 @@ from findex.tokenize import tokenize
 log = logging.getLogger(__name__)
 
 
+type IntArray = npt.NDArray[np.int32]
+
+
+@dataclass(frozen=True, slots=True)
+class TermPostings:
+    """The postings of one term as NumPy views into the index's flat arrays (no copies)."""
+
+    doc_ids: IntArray  # sorted
+    tfs: IntArray
+    positions: IntArray | None  # all positions of this term, posting after posting (len == tfs.sum())
+
+    def __len__(self) -> int:
+        return len(self.doc_ids)
+
+    def to_postings(self) -> list[Posting]:
+        """Materialize Lab 2 ``Posting`` objects (for the Lab 3 API; slow on big lists)."""
+        ids = self.doc_ids.tolist()
+        tfs = self.tfs.tolist()
+        if self.positions is None:
+            return [Posting(d, f) for d, f in zip(ids, tfs, strict=True)]
+        flat = self.positions.tolist()
+        out: list[Posting] = []
+        k = 0
+        for d, f in zip(ids, tfs, strict=True):
+            out.append(Posting(d, f, tuple(flat[k : k + f])))
+            k += f
+        return out
+
+
 class Index(Mapping[str, list[Posting]]):
     """term -> postings list sorted by doc_id.
 
-    Inheriting ``collections.abc.Mapping`` means implementing ``__getitem__``,
-    ``__len__`` and ``__iter__``; ``keys()``, ``items()``, ``get()``, ``==`` and
-    ``in`` come for free. ``__contains__`` is overridden only because a direct
-    dict lookup is faster than Mapping's try/except around ``__getitem__``.
+    Since Lab 8 the postings live in a few flat NumPy ``int32`` arrays (CSR layout):
+    ``doc_ids[term_starts[t] : term_starts[t + 1]]`` are the documents of term *t*,
+    ``tfs`` the matching term frequencies, and ``positions`` every position of every
+    posting, in the same order. One array object per column instead of one Python
+    object per posting: 1.09 M postings take ~9 MB instead of ~70 MB, and loading is
+    a ``np.frombuffer`` (zero copy) instead of creating a million objects.
+
+    The Lab 3 protocol is unchanged: ``ix[term]`` still returns ``list[Posting]``
+    (built on demand), ``len``, ``in``, iteration, ``Mapping`` equality.
     """
 
     def __init__(
         self,
-        postings: dict[str, list[Posting]],
+        terms: list[str],
+        term_starts: npt.NDArray[np.int64],
+        doc_ids: IntArray,
+        tfs: IntArray,
+        positions: IntArray | None,
+        doc_lengths: dict[int, int],
+        doc_meta: dict[int, DocMeta],
+        *,
+        root: str | None = None,
+    ) -> None:
+        self._terms = terms
+        self._term_ids = {t: i for i, t in enumerate(terms)}
+        self._term_starts = term_starts
+        self._doc_ids = doc_ids
+        self._tfs = tfs
+        self._positions = positions
+        # where each posting's positions start in `positions` (cumulative tf)
+        self._pos_starts: npt.NDArray[np.int64] | None = (
+            np.concatenate(([0], np.cumsum(tfs, dtype=np.int64))) if positions is not None else None
+        )
+        self._doc_lengths = doc_lengths
+        self._doc_meta = doc_meta
+        n = max(doc_lengths, default=-1) + 1
+        self._doc_len = np.zeros(n, dtype=np.int32)
+        if doc_lengths:
+            self._doc_len[np.fromiter(doc_lengths.keys(), np.int64, len(doc_lengths))] = np.fromiter(
+                doc_lengths.values(), np.int32, len(doc_lengths)
+            )
+        self.has_positions = positions is not None
+        self.root = root  # corpus directory (or .jsonl file), used to read text for snippets
+
+    @classmethod
+    def from_postings(
+        cls,
+        postings: Mapping[str, list[Posting]],
         doc_lengths: dict[int, int],
         doc_meta: dict[int, DocMeta],
         *,
         has_positions: bool = False,
         root: str | None = None,
-    ) -> None:
-        self._postings = postings
-        self._doc_lengths = doc_lengths
-        self._doc_meta = doc_meta
-        self.has_positions = has_positions
-        self.root = root  # corpus directory, used to read text for snippets
+    ) -> Index:
+        """Build from Lab 2-style ``term -> list[Posting]`` (one pass, then flat arrays)."""
+        terms = list(postings)
+        counts = np.fromiter((len(postings[t]) for t in terms), np.int64, len(terms))
+        starts = np.zeros(len(terms) + 1, dtype=np.int64)
+        np.cumsum(counts, out=starts[1:])
+        ids = np.fromiter((p.doc_id for t in terms for p in postings[t]), np.int32, int(starts[-1]))
+        tfs = np.fromiter((p.tf for t in terms for p in postings[t]), np.int32, int(starts[-1]))
+        pos = None
+        if has_positions:
+            pos = np.fromiter((x for t in terms for p in postings[t] for x in p.positions), np.int32, int(tfs.sum()))
+        return cls(terms, starts, ids, tfs, pos, doc_lengths, doc_meta, root=root)
 
     # ---- the Mapping protocol -------------------------------------------------
     def __getitem__(self, term: str) -> list[Posting]:
-        return self._postings[term]  # KeyError if absent, as a Mapping must
+        tp = self.arrays(term)
+        if tp is None:
+            raise KeyError(term)  # as a Mapping must
+        return tp.to_postings()
 
     def __len__(self) -> int:
-        return len(self._postings)
+        return len(self._terms)
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._postings)
+        return iter(self._terms)
 
     def __contains__(self, term: object) -> bool:
-        return term in self._postings
+        return term in self._term_ids
 
     def __repr__(self) -> str:
         return (
@@ -67,11 +148,36 @@ class Index(Mapping[str, list[Posting]]):
             f"positions={self.has_positions}, root={self.root!r})"
         )
 
-    # Pickle only the data; a cached_property value is recomputed after loading.
     def __getstate__(self) -> dict[str, object]:
         state = self.__dict__.copy()
-        state.pop("avg_doc_length", None)
+        state.pop("avg_doc_length", None)  # cached_property values: recomputed after loading
+        state.pop("all_doc_id_array", None)
         return state
+
+    # ---- array access (Lab 8) -------------------------------------------------
+    def arrays(self, term: str) -> TermPostings | None:
+        """Views (no copies) of *term*'s doc_ids, tfs and positions; None if absent."""
+        t = self._term_ids.get(term)
+        if t is None:
+            return None
+        a, b = int(self._term_starts[t]), int(self._term_starts[t + 1])
+        pos = None
+        if self._positions is not None and self._pos_starts is not None:
+            pos = self._positions[int(self._pos_starts[a]) : int(self._pos_starts[b])]
+        return TermPostings(self._doc_ids[a:b], self._tfs[a:b], pos)
+
+    def doc_id_array(self, term: str) -> IntArray:
+        tp = self.arrays(term)
+        return tp.doc_ids if tp is not None else np.empty(0, dtype=np.int32)
+
+    @property
+    def doc_len_array(self) -> IntArray:
+        """Document lengths indexed by doc_id."""
+        return self._doc_len
+
+    def flat_arrays(self) -> tuple[list[str], npt.NDArray[np.int64], IntArray, IntArray, IntArray | None]:
+        """(terms, term_starts, doc_ids, tfs, positions) - for persistence."""
+        return self._terms, self._term_starts, self._doc_ids, self._tfs, self._positions
 
     # ---- derived attributes ---------------------------------------------------
     @property
@@ -99,22 +205,32 @@ class Index(Mapping[str, list[Posting]]):
 
     def df(self, term: str) -> int:
         """Document frequency: in how many documents *term* occurs (0 if never)."""
-        plist = self._postings.get(term)
-        return len(plist) if plist is not None else 0
+        t = self._term_ids.get(term)
+        return 0 if t is None else int(self._term_starts[t + 1] - self._term_starts[t])
 
     def doc_ids(self, term: str) -> list[int]:
         """Sorted doc_ids of *term* ([] if absent)."""
-        return [p.doc_id for p in self._postings.get(term, ())]
+        return self.doc_id_array(term).tolist()
 
     def all_doc_ids(self) -> list[int]:
         return sorted(self._doc_lengths)
 
+    @functools.cached_property
+    def all_doc_id_array(self) -> IntArray:
+        return np.array(sorted(self._doc_lengths), dtype=np.int32)
+
     def close(self) -> None:
-        """Release the data. With an mmap-backed index this would close the file."""
-        self._postings = {}
-        self._doc_lengths = {}
-        self._doc_meta = {}
+        """Release the data. With an mmap-backed index this would also close the file."""
+        empty = np.empty(0, dtype=np.int32)
+        self._terms, self._term_ids = [], {}
+        self._term_starts = np.zeros(1, dtype=np.int64)
+        self._doc_ids = self._tfs = empty
+        self._positions = None
+        self._pos_starts = None
+        self._doc_lengths, self._doc_meta = {}, {}
+        self._doc_len = empty
         self.__dict__.pop("avg_doc_length", None)
+        self.__dict__.pop("all_doc_id_array", None)
 
 
 # ---------------------------------------------------------------- titles
@@ -185,7 +301,7 @@ def build_index(docs: Iterable[Document], *, positions: bool = False, root: str 
         doc_meta[doc.doc_id] = DocMeta(doc.path, doc.title or title_of(doc.text, doc.path), doc.offset)
 
     # dict(...) freezes the defaultdict: a lookup of an unknown term must not create it
-    return Index(dict(postings), doc_lengths, doc_meta, has_positions=positions, root=root)
+    return Index.from_postings(postings, doc_lengths, doc_meta, has_positions=positions, root=root)
 
 
 def main(argv: list[str] | None = None) -> None:
