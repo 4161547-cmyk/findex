@@ -4,9 +4,8 @@
 
 [![CI](https://github.com/4161547-cmyk/findex/actions/workflows/ci.yml/badge.svg)](https://github.com/4161547-cmyk/findex/actions/workflows/ci.yml)
 
-**Live:** https://findex-4k2t.onrender.com · **API:** https://findex-4k2t.onrender.com/docs · **Demo video (3 min):** YOUR-VIDEO-LINK
+**Live:** https://findex-4k2t.onrender.com · **API:** https://findex-4k2t.onrender.com/docs
 
-![searching findex](docs/demo.gif)
 
 | 2,915 documents · 44 MB · 5.0 M tokens | p95 **47 ms** per search (single user, cache off) | **38×** faster scoring, **27×** faster index loading with NumPy |
 |---|---|---|
@@ -924,7 +923,6 @@ On your own machine use [`oha`](https://github.com/hatoo/oha) — same columns:
 | local, 1 worker, `async def` | `/search` | 50 | 19.7 | 2503 | 3080 | 3443 |
 | local, 1 worker, `def` | `/search` | 50 | 19.4 | 2455 | 3334 | 3681 |
 | local, 4 workers, `def` | `/search` | 50 | 37.0 | 1007 | 3320 | 4457 |
-| deployed (Render free, 0.1 CPU) | `/search` | 20 | *fill in* | | | |
 
 **Reading it with Labs 5–6.** One worker does ~20 searches/s whether the route
 is `def` or `async def`: that is the GIL (Lab 5) — the thread pool moves the
@@ -1113,6 +1111,6 @@ clear, the decimals are not.
 
 ### M4 — Finish
 
-This README's first screen (what it is, live URL, GIF, three numbers), the
+This README's first screen (what it is, live URL, three numbers), the
 architecture diagram, the consolidated measurements and the limitations above;
 `v1.0.0` deployed; tags `lab-08` and `v1.0.0`.
