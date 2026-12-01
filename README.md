@@ -1106,7 +1106,7 @@ queries semantic wins where words are ambiguous across projects (`fastapi
 dependencies yield` 0.4 → 0.8) and loses where an exact identifier matters
 (`global interpreter lock threads` 0.8 → 0.4, `dataframe groupby` 0.4 → 0.2:
 it prefers changelogs that talk *about* group-by). **Hybrid** inherits the
-strengths of both — never below the better of the two on 11 of 15 queries, and
+strengths of both — at least as good as the better of the two on 12 of 15 queries, and
 the best mean (0.41) — because RRF only needs a document to be ranked well by
 *one* list. Fifteen self-labeled queries are a small sample; the direction is
 clear, the decimals are not.
