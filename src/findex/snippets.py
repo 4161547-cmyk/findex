@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 from collections import Counter
@@ -25,13 +26,7 @@ def make_snippet(text: str, terms: Collection[str], *, width: int = 80, mark: tu
     if not terms:
         return ""
     text = unicodedata.normalize("NFC", text)
-    hits: list[tuple[int, int, str]] = []
-    for m in WORD_RE.finditer(text.translate(_APOS)):  # translate keeps offsets (1 char -> 1 char)
-        tok = normalize(m.group())
-        if tok in terms:
-            hits.append((m.start(), m.end(), tok))
-            if len(hits) >= MAX_HITS:
-                break
+    hits = find_hits(text, terms, MAX_HITS)
     if not hits:
         return ""
 
@@ -78,10 +73,77 @@ def highlight(text: str, terms: Collection[str], mark: tuple[str, str] = ("**", 
         return text
     parts: list[str] = []
     cursor = 0
-    for m in WORD_RE.finditer(text.translate(_APOS)):
-        if normalize(m.group()) in terms:
-            parts.append(text[cursor : m.start()])
-            parts.append(f"{mark[0]}{text[m.start() : m.end()]}{mark[1]}")
-            cursor = m.end()
+    for start, end, _ in find_hits(text, terms, None):
+        parts.append(text[cursor:start])
+        parts.append(f"{mark[0]}{text[start:end]}{mark[1]}")
+        cursor = end
     parts.append(text[cursor:])
     return "".join(parts)
+
+
+_WORD_CHAR = re.compile(r"[\w\u0300-\u036f]")
+
+
+@functools.lru_cache(maxsize=256)
+def _terms_regex(terms: frozenset[str]) -> re.Pattern[str]:
+    """One alternation of the (normalized) terms, longest first."""
+    return re.compile("|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True)))
+
+
+def find_hits(text: str, terms: Collection[str], limit: int | None) -> list[tuple[int, int, str]]:
+    """(start, end, term) of every whole-token occurrence of a query term in the NFC *text*.
+
+    Lab 8 fast path (the profile's #1 hotspot was normalizing every word of the
+    document separately): normalize the whole text once - NFC, casefold and the
+    apostrophe mapping run as C loops over the string - and, where that keeps the
+    length (almost always; ``ß`` -> ``ss`` does not), let one regex alternation of
+    the terms find candidates in C. Each candidate is accepted only if the
+    tokenizer would produce exactly that token there. A text whose length changes
+    is processed line by line, so only the few lines with ``ß`` take the slow path.
+    """
+    wanted = frozenset(terms)
+    hits: list[tuple[int, int, str]] = []
+    folded = normalize(text)
+    if len(folded) == len(text):
+        _fast_hits(folded, 0, wanted, hits, limit)
+        return hits
+    lines = text.splitlines(keepends=True)  # NFC and casefold never cross a line break
+    offset = 0
+    for b in range(0, len(lines), 64):  # blocks of 64 lines; only blocks that change length go line by line
+        block = "".join(lines[b : b + 64])
+        folded_block = normalize(block)
+        if len(folded_block) == len(block):
+            _fast_hits(folded_block, offset, wanted, hits, limit)
+            offset += len(block)
+        else:
+            for line in lines[b : b + 64]:
+                folded_line = normalize(line)
+                if len(folded_line) == len(line):
+                    _fast_hits(folded_line, offset, wanted, hits, limit)
+                else:
+                    for m in WORD_RE.finditer(line.translate(_APOS)):  # slow path: word by word
+                        tok = normalize(m.group())
+                        if tok in wanted:
+                            hits.append((offset + m.start(), offset + m.end(), tok))
+                offset += len(line)
+        if limit is not None and len(hits) >= limit:
+            return hits[:limit]
+    return hits
+
+
+def _fast_hits(
+    folded: str, offset: int, wanted: frozenset[str], hits: list[tuple[int, int, str]], limit: int | None
+) -> None:
+    for m in _terms_regex(wanted).finditer(folded):
+        start = m.start()
+        if start > 0 and (
+            _WORD_CHAR.match(folded, start - 1)
+            or (folded[start - 1] == "'" and start > 1 and _WORD_CHAR.match(folded, start - 2))
+        ):
+            continue  # in the middle of a word
+        tok = WORD_RE.match(folded, start)
+        if tok is None or tok.group() not in wanted:
+            continue  # a longer token, e.g. "don't" for "don"
+        hits.append((offset + start, offset + tok.end(), tok.group()))
+        if limit is not None and len(hits) >= limit:
+            return
