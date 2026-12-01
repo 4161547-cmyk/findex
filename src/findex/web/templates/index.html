@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}{{ q ~ " — " if q }}findex{% endblock %}
+{% block extra_controls %}
+  <select name="scorer" aria-label="ranking">
+    <option value="bm25" {{ "selected" if scorer == "bm25" }}>BM25</option>
+    <option value="tfidf" {{ "selected" if scorer == "tfidf" }}>TF-IDF</option>
+  </select>
+{% endblock %}
+{% block content %}
+<section id="results">
+  {% if error %}
+    <p class="error">{{ error }}</p>
+  {% elif result %}
+    <p class="meta">{{ "{:,}".format(result.total) }} documents · page {{ result.page }} of {{ result.pages }}
+      · {{ result.took_ms }} ms · {{ result.scorer | upper }}</p>
+    {% for hit in result.results %}
+      <article class="hit">
+        <a class="title" href="/doc/{{ hit.doc_id }}?q={{ q | urlencode }}">{{ hit.title }}</a>
+        <div class="path">{{ hit.path }} <span class="score">score {{ "%.2f" | format(hit.score) }}</span></div>
+        <p class="snippet">{{ hit.snippet_html | safe }}</p>
+      </article>
+    {% else %}
+      <p class="meta">No documents match <b>{{ q }}</b>.</p>
+    {% endfor %}
+    {% if result.pages > 1 %}
+      <nav class="pager">
+        {% if result.page > 1 %}<a href="/?q={{ q | urlencode }}&scorer={{ scorer }}&page={{ result.page - 1 }}">← previous</a>{% endif %}
+        <span>{{ result.page }} / {{ result.pages }}</span>
+        {% if result.page < result.pages %}<a href="/?q={{ q | urlencode }}&scorer={{ scorer }}&page={{ result.page + 1 }}">next →</a>{% endif %}
+      </nav>
+    {% endif %}
+  {% else %}
+    <div class="intro">
+      <p>Full-text search over <b>{{ "{:,}".format(docs) }}</b> documentation pages of CPython, Django, NumPy,
+        pandas, scikit-learn, FastAPI, Flask, Requests and pytest — {{ "{:,}".format(terms) }} distinct terms.</p>
+      <p>Operators: <code>AND</code> (implicit), <code>OR</code>, <code>NOT</code>, <code>( … )</code>,
+        <code>"exact phrase"</code>.</p>
+      <p class="examples">Try:
+        {% for ex in examples %}<a href="/?q={{ ex | urlencode }}">{{ ex }}</a>{% endfor %}</p>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}
