@@ -1,0 +1,14 @@
+.venv
+.venv-ft
+data
+dist
+*.bin
+*.pkl
+.git
+.github
+.pytest_cache
+.ruff_cache
+.hypothesis
+.coverage
+__pycache__
+docs

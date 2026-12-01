@@ -1,0 +1,16 @@
+# Render Blueprint: New + > Blueprint > pick this repository.
+services:
+  - type: web
+    name: findex
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: LOG_LEVEL
+        value: info
+      - key: CACHE_SIZE
+        value: "256"
+      # PORT is set by Render; INDEX_PATH is baked into the image (/app/index.bin)

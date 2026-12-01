@@ -35,3 +35,16 @@ jobs:
         with:
           name: dist
           path: dist/
+  docker:
+    runs-on: ubuntu-latest
+    needs: check
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image (downloads the corpus and builds the index)
+        run: docker build -t findex .
+      - name: Run it and wait for /health
+        run: |
+          docker run -d --name findex -p 8000:8000 findex
+          for i in $(seq 1 60); do curl -fs localhost:8000/health && break; sleep 2; done
+          curl -fs "localhost:8000/search?q=asyncio+%22event+loop%22&k=3"
+          docker logs findex | tail -20
