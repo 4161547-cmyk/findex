@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import pickle
 import struct
 import time
@@ -28,6 +29,7 @@ from rich.table import Table
 from findex import __version__, store
 from findex.corpus import Document, iter_documents, iter_paths
 from findex.index import Index, build_index
+from findex.parallel import build_index_parallel
 from findex.query import PositionsRequiredError, QuerySyntaxError
 from findex.ranking import SCORERS, Searcher
 
@@ -100,6 +102,12 @@ def _load(path: Path) -> Index:
         raise fail(f"cannot read index {path}: {e}") from None
 
 
+class ExecutorChoice(StrEnum):
+    serial = "serial"
+    threads = "threads"
+    processes = "processes"
+
+
 @app.command("index")
 def index_cmd(
     corpus: Annotated[Path, typer.Argument(help="Corpus directory (or .jsonl file).")],
@@ -107,6 +115,10 @@ def index_cmd(
     positions: Annotated[bool, typer.Option(help="Store token positions (needed for phrases).")] = True,
     limit: Annotated[int | None, typer.Option(min=1, help="Only the first N documents.")] = None,
     fmt: Annotated[FormatChoice, typer.Option("--format", help="File format.")] = FormatChoice.binary,
+    workers: Annotated[int, typer.Option("--workers", "-w", min=1, help="Parallel workers.")] = os.cpu_count() or 1,
+    executor: Annotated[
+        ExecutorChoice, typer.Option(help="How to run the workers (processes win for CPU-bound indexing).")
+    ] = ExecutorChoice.processes,
 ) -> None:
     """Build the index of CORPUS and save it."""
     if not corpus.exists():
@@ -114,12 +126,6 @@ def index_cmd(
     total = None if corpus.is_file() else sum(1 for _ in iter_paths(corpus))
     if limit is not None and total is not None:
         total = min(total, limit)
-
-    def docs_with_limit() -> Iterator[Document]:
-        for n, doc in enumerate(iter_documents(corpus)):
-            if limit is not None and n >= limit:
-                return
-            yield doc
 
     t0 = time.perf_counter()
     with Progress(
@@ -130,9 +136,29 @@ def index_cmd(
         console=err,
         transient=True,
     ) as progress:
-        docs = progress.track(docs_with_limit(), total=total)
-        root = str(corpus.resolve()) if corpus.is_dir() else None
-        index = build_index(docs, positions=positions, root=root)
+        task = progress.add_task("index", total=total)
+        if corpus.is_dir():
+            index, stats = build_index_parallel(
+                corpus,
+                workers=workers,
+                executor=executor.value,
+                positions=positions,
+                limit=limit,
+                on_chunk_done=lambda n: progress.advance(task, n),
+            )
+            log.info(
+                "%s x %d: map %.2f s, merge %.2f s", executor.value, workers, stats.map_seconds, stats.merge_seconds
+            )
+        else:  # a .jsonl file is one stream: index it serially
+
+            def docs_with_limit() -> Iterator[Document]:
+                for n, doc in enumerate(iter_documents(corpus)):
+                    if limit is not None and n >= limit:
+                        return
+                    progress.advance(task)
+                    yield doc
+
+            index = build_index(docs_with_limit(), positions=positions, root=str(corpus.resolve()))
     store.save(index, out_path, fmt.value)
     elapsed = time.perf_counter() - t0
     log.info("wrote %s (%s)", out_path, fmt.value)
