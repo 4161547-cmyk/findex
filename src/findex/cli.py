@@ -256,6 +256,39 @@ def crawl_cmd(
     )
 
 
+@app.command("serve")
+def serve_cmd(
+    index_path: Annotated[
+        Path | None, typer.Option("--index", "-i", help="Index file (default: $INDEX_PATH, else index.bin).")
+    ] = None,
+    host: Annotated[str | None, typer.Option(help="Bind address (default: $HOST, else 127.0.0.1).")] = None,
+    port: Annotated[int | None, typer.Option(help="Port (default: $PORT, else 8000).")] = None,
+    workers: Annotated[int, typer.Option(min=1, help="uvicorn worker processes.")] = 1,
+) -> None:
+    """Serve the search API and web page with uvicorn."""
+    import uvicorn
+
+    from findex.web.logs import log_config
+    from findex.web.settings import Settings
+
+    if index_path is not None:
+        os.environ["INDEX_PATH"] = str(index_path)  # worker processes read their settings from the environment
+    settings = Settings()
+    if not settings.index_path.is_file():
+        raise fail(f"index file not found: {settings.index_path} (build one with `findex index`)")
+    uvicorn.run(
+        "findex.web.app:create_app",
+        factory=True,
+        host=host or settings.host,
+        port=port or settings.port,
+        workers=workers,
+        log_config=log_config(settings.log_level),
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+        timeout_graceful_shutdown=10,
+    )
+
+
 @app.command("search")
 def search_cmd(
     index_path: Annotated[Path, typer.Argument(metavar="INDEX", help="Index file built by `findex index`.")],
@@ -325,3 +358,7 @@ def stats_cmd(
         for rank, (term, count) in enumerate(collection_freq.most_common(top), start=1):
             terms.add_row(str(rank), escape(term), f"{count:,}", f"{index.df(term):,}")
         out.print(terms)
+
+
+if __name__ == "__main__":
+    app()

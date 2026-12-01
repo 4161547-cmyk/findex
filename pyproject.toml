@@ -1,6 +1,6 @@
 [project]
 name = "findex"
-version = "0.4.0"
+version = "0.7.0"
 description = "A full-text search engine over the documentation of the Python ecosystem"
 readme = "README.md"
 authors = [{ name = "4161547-cmyk", email = "4161547@stud.kai.edu.ua" }]
@@ -8,10 +8,14 @@ requires-python = ">=3.12"
 license = "MIT"
 classifiers = ["Programming Language :: Python :: 3", "Environment :: Console", "Topic :: Text Processing :: Indexing"]
 dependencies = [
+    "fastapi>=0.165.0",
     "httpx>=0.29.0",
+    "jinja2>=3.1.6",
+    "pydantic-settings>=2.16.3",
     "rich>=13",
     "selectolax>=1.0.2",
     "typer>=0.12",
+    "uvicorn[standard]>=0.55.0",
 ]
 
 [project.scripts]
@@ -44,6 +48,7 @@ ignore = ["RUF001", "RUF002", "RUF003"]  # Cyrillic / typographic quotes in test
 testpaths = ["tests"]
 addopts = "--strict-markers"
 markers = ["slow: takes more than a second (deselect with -m 'not slow')"]
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient` is deprecated:DeprecationWarning"]
 
 [tool.coverage.run]
 source = ["findex"]
