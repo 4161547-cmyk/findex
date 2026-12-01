@@ -69,3 +69,19 @@ def make_snippet(text: str, terms: Collection[str], *, width: int = 80, mark: tu
     parts.append(text[cursor:hi])
     body = _WS.sub(" ", _RULE.sub(" ", "".join(parts))).strip()
     return f"{'…' if lo > 0 else ''}{body}{'…' if hi < len(text) else ''}"
+
+
+def highlight(text: str, terms: Collection[str], mark: tuple[str, str] = ("**", "**")) -> str:
+    """The whole *text* (NFC) with every occurrence of a query term wrapped in *mark*."""
+    text = unicodedata.normalize("NFC", text)
+    if not terms:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for m in WORD_RE.finditer(text.translate(_APOS)):
+        if normalize(m.group()) in terms:
+            parts.append(text[cursor : m.start()])
+            parts.append(f"{mark[0]}{text[m.start() : m.end()]}{mark[1]}")
+            cursor = m.end()
+    parts.append(text[cursor:])
+    return "".join(parts)
