@@ -503,3 +503,177 @@ in an isolated environment. The `v0.4.0` GitHub Release has the wheel attached:
 uv tool install https://github.com/4161547-cmyk/findex/releases/download/v0.4.0/findex-0.4.0-py3-none-any.whl
 findex --help
 ```
+
+---
+
+## Lab 5 — Concurrency and the GIL
+
+**Goal:** use more than one core for `findex index`, and explain what happened.
+
+### What is where
+
+| Module | What it does |
+|---|---|
+| `src/findex/parallel.py` | `build_partial(root, paths, start_id)` — module-level (picklable), receives **paths**, returns a compact `PartialIndex` of `array('I')` columns. `merge(partials)` — concatenates postings in chunk order. `build_index_parallel(root, workers, executor)` — the same two functions under a plain loop, `ThreadPoolExecutor` or `ProcessPoolExecutor` (always `spawn`). |
+| `findex index --workers N --executor {serial,threads,processes}` | default: `processes`, `os.cpu_count()` workers |
+| `tests/test_parallel.py` | `merge([build_partial(all_paths)])` is **byte-identical** to the Lab 4 index; all three executors × 1 and 3 workers give byte-identical index files; a failing worker re-raises in the parent with the worker's traceback as `__cause__` |
+| `scripts/bench_lab05.py`, `plot_lab05.py`, `race_lab05.py`, `io_lab05.py` | the measurements below |
+
+Design decisions:
+
+* **doc_ids are assigned up front:** chunk *i* starts at the number of files
+  before it, so every partial's postings are already globally sorted and the
+  merge is a concatenation.
+* **More chunks than workers** (4 per worker): one chunk full of huge files
+  (the 1.5 MB pytest plugin list) would otherwise leave the other workers idle.
+* **Data in, data out are small:** arguments are 107 KiB of paths in total;
+  the 8 partials come back as 39 MiB of pickled arrays (0.7 s to pickle, 0.3 s
+  to unpickle) — not 44 MB of text going out *and* tokens coming back.
+* **Failure is loud:** `as_completed` → `fut.result()` re-raises the worker's
+  exception; remaining chunks are cancelled; typer prints the full traceback,
+  including the remote one (`concurrent.futures.process._RemoteTraceback`).
+* **spawn-safe:** worker processes are always started with `spawn` (the
+  Windows default) and the only launch point is the CLI entry point, so no
+  module-level code starts processes on import.
+
+### Benchmark
+
+`uv run python scripts/bench_lab05.py data/ --runs 3` — full corpus (2,915 docs,
+positions on), every run in a fresh process, median of 3 (± half the spread).
+CPU = parent CPU + CPU of the worker processes (measured with `psutil` just
+before the pool shuts down). Peak RSS = of the parent process.
+
+*Machine: Intel Xeon @ 2.10 GHz, **2 vCPU**, 8 GB RAM, Linux; CPython 3.13.18
+and 3.13.14 free-threaded (`sys._is_gil_enabled() == False`).*
+
+| Executor | Workers | Wall (s, median) | CPU (s) | Peak RSS (MiB) | Merge (s) | Speedup |
+|---|---|---|---|---|---|---|
+| serial | 1 | 6.60 ± 0.24 | 6.5 | 444 | 1.92 | 1.00× |
+| threads | 1 | 7.09 ± 0.09 | 7.0 | 475 | 2.09 | 0.93× |
+| threads | 2 | 8.28 ± 0.20 | 8.1 | 496 | 2.28 | 0.80× |
+| threads | 4 | 7.92 ± 0.05 | 7.9 | 514 | 2.18 | 0.83× |
+| threads | 8 | 8.80 ± 0.32 | 8.8 | 552 | 2.14 | 0.75× |
+| processes | 1 | 7.51 ± 0.25 | 7.7 | 493 | 2.08 | 0.88× |
+| processes | 2 | 5.95 ± 0.12 | 8.3 | 490 | 2.41 | 1.11× |
+| processes | 4 | 6.72 ± 0.31 | 9.7 | 501 | 2.91 | 0.98× |
+| processes | 8 | 6.63 ± 0.08 | 10.0 | 522 | 2.66 | 1.00× |
+| serial (3.13t) | 1 | 7.73 ± 0.23 | 7.6 | 536 | 2.30 | 0.85× |
+| threads (3.13t) | 1 | 7.78 ± 0.23 | 7.7 | 555 | 2.34 | 0.85× |
+| threads (3.13t) | 2 | 6.14 ± 0.16 | 8.8 | 573 | 2.30 | 1.07× |
+| threads (3.13t) | 4 | 6.12 ± 0.21 | 9.1 | 593 | 2.55 | 1.08× |
+| threads (3.13t) | 8 | 6.22 ± 0.46 | 9.3 | 622 | 2.49 | 1.06× |
+
+Speedup is always against the normal (GIL) serial build. `os.cpu_count()` is
+2 here, so the "all CPUs" column coincides with 2.
+
+![speedup vs workers](docs/lab05_speedup.png)
+
+Free-threaded setup used for the 3.13t rows:
+
+```bash
+uv python install 3.13t
+uv venv .venv-ft --python 3.13t
+uv pip install -p .venv-ft --no-deps -e .      # the indexer itself needs only the stdlib
+uv pip install -p .venv-ft psutil
+.venv-ft/bin/python -c "import sys; print(sys._is_gil_enabled())"   # False
+uv run python scripts/bench_lab05.py data/ --python .venv-ft/bin/python \
+    --executors serial threads --suffix " (3.13t)" --baseline 6.60
+```
+
+(`--no-deps`, because `pydantic-core`, pulled in by `typer`, has no
+free-threaded wheel yet and fails to build from source — a real-world
+free-threading compatibility gap.)
+
+### Why the numbers look like this
+
+**Threads under the GIL made indexing slower** (0.75–0.93×). Indexing is
+pure-Python CPU work: regex matching, `casefold`, dict and `Counter` updates.
+To run a single bytecode a thread must hold the GIL, so with 8 threads there
+is still exactly one thread working at any moment; the other seven are
+waiting for the lock. Every 5 ms (`sys.getswitchinterval()`) the running thread
+is asked to drop the GIL and a waiting one is woken — that hand-off, the
+contention on the lock and the cold caches after each switch are pure
+overhead, which is why CPU time *grows* with threads (6.5 → 8.8 s) while the
+useful work is the same. Threads only help when the work releases the GIL:
+the I/O counter-benchmark below shows them scaling 40× on 50 slow HTTP requests.
+
+**Processes do run in parallel** — each worker is a separate interpreter with
+its own GIL — but they pay for it. CPU time rises from 6.5 s to 8.3–10 s: each
+`spawn`ed worker starts a fresh interpreter and re-imports `findex` (~0.3 s),
+the partial indexes are pickled, sent over a pipe and unpickled (~1 s of CPU
+for 39 MiB), and the parent's merge has to build 1.09 M `Posting` objects
+from the arrays. Wall time can drop only because that extra CPU is spread
+over two cores. Peak RSS of the parent barely changes, because the parent
+holds the same final index; the workers' own memory (one chunk each) is in
+other processes and is not in this column.
+
+**Amdahl's law is the merge column.** The merge is sequential and takes 1.9 s
+of the 6.6 s serial build — 29 %. With *p* = 0.71 parallelizable,
+the best possible speedup is 1 / (0.29 + 0.71 / n): 1.55× on 2 cores and
+**3.4× with infinite cores**. On this 2-vCPU machine we got 1.11×; on a
+machine with more cores the plot will bend towards the dotted Amdahl bound,
+not the dashed ideal line. To go further the merge itself must shrink (keep
+postings as arrays instead of building `Posting` objects — Lab 8) or be
+parallelized (merge disjoint term ranges in parallel).
+
+**On 3.13t, the same threads did run in parallel**: 2 threads 6.14 s vs 7.78 s
+with 1 (1.27× relative to its own serial run, close to processes' 1.26× over
+their 1-worker run) — with no pickling and lower CPU than processes. Two
+costs are visible: free-threaded single-thread code is ~17 % slower here
+(7.73 s vs 6.60 s serial: per-object locking, no specializing optimizations
+yet for some paths), and the build still cannot beat Amdahl. With 2 vCPUs,
+4 and 8 threads add nothing.
+
+### The race the GIL was hiding
+
+`findex` has no shared mutable state between workers by design (each fills
+its own `PartialIndex`), so no race was exposed in the indexer itself. To see
+what *would* have happened with the obvious "shared `Counter`" design,
+`scripts/race_lab05.py` runs 4 threads that each count 62,616 tokens into
+one Counter with `shared[tok] += 1`:
+
+```text
+$ uv run python scripts/race_lab05.py                    # normal build
+python 3.13.18, GIL enabled: True
+shared Counter, no lock (racy)     total    250,464  lost        0   0.03 s
+shared Counter + Lock              total    250,464  lost        0   0.08 s
+Counter per thread, merged at end  total    250,464  lost        0   0.04 s
+
+$ .venv-ft/bin/python scripts/race_lab05.py              # free-threaded
+python 3.13.14, GIL enabled: False
+shared Counter, no lock (racy)     total    248,793  lost    1,671   0.13 s
+shared Counter + Lock              total    250,464  lost        0   0.23 s
+Counter per thread, merged at end  total    250,464  lost        0   0.05 s
+```
+
+`shared[tok] += 1` is three steps — read the value (`BINARY_SUBSCR`), add 1
+(`BINARY_OP +=`), write it back (`STORE_SUBSCR`). If two threads read the same
+old value before either writes, one increment is lost. Under the GIL a switch
+between those steps is merely *rare* (a switch can only happen every 5 ms), so
+the code looked correct; it was never correct. Without the GIL, two cores
+interleave the steps constantly: 1,671 increments lost. Two fixes: a `Lock`
+around the update (correct, but 2× slower — the lock is now the bottleneck),
+or **no shared state**: each thread fills its own Counter and the results are
+merged once — correct *and* the fastest, and exactly the map-reduce shape of
+`build_partial` / `merge`.
+
+### Counter-benchmark: I/O-bound work, where threads do scale
+
+`uv run python scripts/io_lab05.py` — 100 HTTP requests to a local server (in
+its own process) that answers each after 50 ms:
+
+| Threads | Wall (s, median) | Speedup |
+|---|---|---|
+| 1 | 5.18 | 1.0× |
+| 5 | 1.04 | 5.0× |
+| 20 | 0.27 | 19.1× |
+| 50 | 0.13 | 40.8× |
+
+While a thread waits in `socket.recv` it has released the GIL, so 50 waits
+overlap. (A bug worth remembering: the first version capped out at 5× because
+`ThreadingHTTPServer` listens with a backlog of 5 by default — the 6th
+simultaneous connection was dropped and retried a second later. The client
+was fine; the server was the bottleneck.)
+
+**Default:** `--executor processes` wins on this machine, so it is the default
+of `findex index`.

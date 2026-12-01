@@ -18,3 +18,4 @@ data/
 .hypothesis/
 .pytest_cache/
 .ruff_cache/
+.venv-ft/
