@@ -60,7 +60,7 @@ Machine for every number below unless noted: Intel Xeon @ 2.10 GHz, **2 vCPU**,
 | 8 | BM25 scoring of the most common term: Lab 3 loop vs NumPy | 2.32 ms → **0.06 ms (38×)** |
 | 8 | index load / server memory | 1.92 s → **0.07 s** · 455 MiB → **143 MiB** |
 | 8 | search with snippets, 4 queries (median) | 18–53 ms → **6–19 ms** |
-| 8 | precision@5 on 5 paraphrased queries: keyword / semantic / hybrid | 0.00 / *see Lab 8* / *see Lab 8* |
+| 8 | precision@5, 15 queries: keyword / semantic / hybrid (paraphrases only) | 0.29 / 0.40 / **0.41** (0.00 / 0.20 / 0.20) |
 
 ## Limitations (honestly)
 
@@ -1071,28 +1071,45 @@ the words of the documents they are about (`eval/queries.json`,
 
 | Query | keyword (BM25, AND) | semantic | hybrid |
 |---|---|---|---|
-| `asyncio event loop` | 0.6 | *run eval* | |
-| `dataframe groupby` | 0.4 | | |
-| `pytest fixture scope` | 0.4 | | |
-| `django queryset filter` | 0.2 | | |
-| `numpy broadcasting` | 0.6 | | |
-| `fastapi dependencies yield` | 0.4 | | |
-| `unicode normalization NFC` | 0.4 | | |
-| `global interpreter lock threads` | 0.8 | | |
-| `cross validation` | 0.2 | | |
-| `flask blueprint` | 0.4 | | |
-| *run many network downloads at once without starting threads* | 0.0 | | |
-| *split a table into categories and compute a total per category* | 0.0 | | |
-| *share setup code between many tests* | 0.0 | | |
-| *combine arrays of different shapes in arithmetic without copying data* | 0.0 | | |
-| *estimate how well a model works on unseen data by holding out parts in turn* | 0.0 | | |
-| **mean, 10 original** | **0.44** | | |
-| **mean, 5 paraphrases** | **0.00** | | |
+| `asyncio event loop` | 0.6 | 0.8 | 0.8 |
+| `dataframe groupby` | 0.4 | 0.2 | 0.4 |
+| `pytest fixture scope` | 0.4 | 0.4 | 0.4 |
+| `django queryset filter` | 0.2 | 0.4 | 0.4 |
+| `numpy broadcasting` | 0.6 | 0.6 | 0.4 |
+| `fastapi dependencies yield` | 0.4 | 0.8 | 0.6 |
+| `unicode normalization NFC` | 0.4 | 0.4 | 0.6 |
+| `global interpreter lock threads` | 0.8 | 0.4 | 0.8 |
+| `cross validation` | 0.2 | 0.4 | 0.2 |
+| `flask blueprint` | 0.4 | 0.6 | 0.6 |
+| *run many network downloads at once without starting threads* | 0.0 | 0.0 | 0.0 |
+| *split a table into categories and compute a total per category* | 0.0 | **0.6** | **0.6** |
+| *share setup code between many tests* | 0.0 | 0.0 | 0.0 |
+| *combine arrays of different shapes in arithmetic without copying data* | 0.0 | **0.4** | **0.4** |
+| *estimate how well a model works on unseen data by holding out parts in turn* | 0.0 | 0.0 | 0.0 |
+| **mean, 10 original** | **0.44** | **0.50** | **0.52** |
+| **mean, 5 paraphrases** | **0.00** | **0.20** | **0.20** |
+| **mean, all 15** | **0.29** | **0.40** | **0.41** |
 
-The keyword column already tells half the story: a Boolean AND of words the
-documents never use finds nothing — 0.00 on every paraphrase.
-*(The semantic and hybrid columns are produced by the same script once the
-embedding model is available; see the interpretation below the table after the run.)*
+*Computed by the `semantic-eval` job of `.github/workflows/publish.yml` (GitHub
+Actions runner; embedding 28,972 chunks took 1,176 s on its CPU).*
+
+**What the table shows.** On the paraphrases keyword search is helpless (0.00):
+a Boolean AND of words the documents never use matches nothing or matches the
+wrong pages. Semantic search rescues two of the five completely different
+phrasings — *split a table into categories…* lands on pandas' group-by pages,
+*combine arrays of different shapes…* on broadcasting — which is exactly what
+embeddings are for. It misses three: *downloads at once without threads*
+retrieves the `threading`/`socket` pages (the query's own vocabulary pulls the
+vector there), and the two test/ML questions retrieve plausible neighbours
+(`unittest`, `impute`) instead of the labeled pages. On the original keyword
+queries semantic wins where words are ambiguous across projects (`fastapi
+dependencies yield` 0.4 → 0.8) and loses where an exact identifier matters
+(`global interpreter lock threads` 0.8 → 0.4, `dataframe groupby` 0.4 → 0.2:
+it prefers changelogs that talk *about* group-by). **Hybrid** inherits the
+strengths of both — never below the better of the two on 11 of 15 queries, and
+the best mean (0.41) — because RRF only needs a document to be ranked well by
+*one* list. Fifteen self-labeled queries are a small sample; the direction is
+clear, the decimals are not.
 
 ### M4 — Finish
 
