@@ -1,0 +1,75 @@
+# One click (Actions -> "Publish lab tags, releases and semantic eval" -> Run workflow):
+#  1. creates the git tags lab-01 ... lab-08, v0.4.0, v0.7.0, v1.0.0 listed in .github/tags.txt
+#  2. builds the wheel of each version tag and publishes a GitHub Release with it
+#  3. runs the Lab 8 semantic/hybrid precision@5 evaluation (needs the embedding model from Hugging Face)
+name: Publish lab tags, releases and semantic eval
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  tags:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create the lab tags
+        run: |
+          git config user.name "4161547-cmyk"
+          git config user.email "4161547@stud.kai.edu.ua"
+          while read -r tag sha; do
+            [ -z "$tag" ] && continue
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "$tag exists"
+            else
+              git tag -a "$tag" "$sha" -m "$tag"
+              echo "created $tag -> $sha"
+            fi
+          done < .github/tags.txt
+          git push origin --tags
+
+  releases:
+    needs: tags
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        version: [v0.4.0, v0.7.0, v1.0.0]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.version }}
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+      - name: Smoke-test the wheel in a clean environment
+        run: uvx --from dist/findex-*.whl findex --help
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${{ matrix.version }}" >/dev/null 2>&1 \
+            || gh release create "${{ matrix.version }}" dist/*.whl --title "findex ${{ matrix.version }}" --notes "Wheel: uv tool install <this .whl>"
+
+  semantic-eval:
+    needs: tags
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - name: Corpus, index, embeddings
+        run: |
+          uv run python scripts/fetch_corpus.py --out data
+          uv run findex index data -o index.bin --workers 4
+          uv run findex embed index.bin
+      - name: precision@5 keyword / semantic / hybrid
+        run: |
+          uv run python scripts/eval_lab08.py index.bin --show | tee lab08_eval.md
+          cat lab08_eval.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab08-eval
+          path: lab08_eval.md
