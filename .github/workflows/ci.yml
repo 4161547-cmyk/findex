@@ -21,7 +21,9 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pyright
-      - run: uv run pytest --cov=findex --cov-report=term
+      - run: uv run pytest --cov=findex --cov-report=term --benchmark-disable
+      - name: Performance budgets (pytest-benchmark)
+        run: uv run pytest tests/test_bench.py --benchmark-only --benchmark-json=benchmark.json
   build:
     runs-on: ubuntu-latest
     needs: check

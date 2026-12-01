@@ -1,6 +1,6 @@
 [project]
 name = "findex"
-version = "0.7.0"
+version = "1.0.0"
 description = "A full-text search engine over the documentation of the Python ecosystem"
 readme = "README.md"
 authors = [{ name = "4161547-cmyk", email = "4161547@stud.kai.edu.ua" }]
@@ -9,8 +9,10 @@ license = "MIT"
 classifiers = ["Programming Language :: Python :: 3", "Environment :: Console", "Topic :: Text Processing :: Indexing"]
 dependencies = [
     "fastapi>=0.165.0",
+    "fastembed>=0.9.1",
     "httpx>=0.29.0",
     "jinja2>=3.1.6",
+    "numpy>=2.5.5",
     "pydantic-settings>=2.16.3",
     "rich>=13",
     "selectolax>=1.0.2",
@@ -30,10 +32,13 @@ dev = [
     "hypothesis>=6.170.26",
     "matplotlib>=3.11.2",
     "psutil>=7.2.2",
+    "py-spy>=0.4.4",
     "pyright[nodejs]>=1.1.414",
     "pytest>=8",
+    "pytest-benchmark>=5.3.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.6",
+    "scalene>=2.4.0",
 ]
 
 [tool.ruff]

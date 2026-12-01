@@ -17,6 +17,7 @@ class SearchHit(BaseModel):
 class SearchResponse(BaseModel):
     query: str
     scorer: str
+    mode: str = "keyword"
     page: int
     k: int
     total: int = Field(description="number of matching documents")
@@ -35,6 +36,7 @@ class DocumentResponse(BaseModel):
 
 class StatsResponse(BaseModel):
     version: str
+    semantic: bool = False
     documents: int
     terms: int
     tokens: int

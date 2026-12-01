@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 from findex import __version__
 from findex.documents import document_text
 from findex.query import PositionsRequiredError, QuerySyntaxError
-from findex.ranking import SCORERS, Searcher
+from findex.ranking import SCORERS, Searcher, SemanticUnavailableError
 from findex.web.deps import get_searcher, get_settings
 from findex.web.highlight import MARK, plain, to_html
 from findex.web.schemas import DocumentResponse, ErrorResponse, Health, SearchHit, SearchResponse, StatsResponse
@@ -25,15 +25,25 @@ K = Annotated[int, Query(ge=1, le=100, description="results per page")]
 PAGE = Annotated[int, Query(ge=1, le=100, description="1-based page number")]
 SCORER = Annotated[Literal["bm25", "tfidf"], Query(description="ranking function")]
 SEARCHER = Annotated[Searcher, Depends(get_searcher)]
+MODE = Annotated[Literal["keyword", "semantic", "hybrid"], Query(description="keyword (BM25), semantic, hybrid (RRF)")]
 
 
-def run_search(searcher: Searcher, q: str, k: int, page: int, scorer: Literal["bm25", "tfidf"]) -> SearchResponse:
-    """The CPU-bound part: parse, merge, score, snippets (~5-50 ms)."""
+def run_search(
+    searcher: Searcher,
+    q: str,
+    k: int,
+    page: int,
+    scorer: Literal["bm25", "tfidf"],
+    mode: Literal["keyword", "semantic", "hybrid"] = "keyword",
+) -> SearchResponse:
+    """The CPU-bound part: parse, merge, score, snippets (~5-20 ms)."""
     t0 = time.perf_counter()
     try:
-        total, results = searcher.search_page(q, SCORERS[scorer], k, page, mark=MARK)
+        total, results = searcher.search_page(q, SCORERS[scorer], k, page, mark=MARK, mode=mode)
     except (QuerySyntaxError, PositionsRequiredError) as e:
         raise HTTPException(status_code=400, detail=f"bad query: {e}") from None
+    except SemanticUnavailableError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
     hits = [
         SearchHit(
             doc_id=r.doc_id,
@@ -73,15 +83,17 @@ def search_router(*, async_route: bool) -> APIRouter:
 
         @r.get("/search", response_model=SearchResponse, responses=ERRORS)
         async def search_async(
-            searcher: SEARCHER, q: Q, k: K = 10, page: PAGE = 1, scorer: SCORER = "bm25"
+            searcher: SEARCHER, q: Q, k: K = 10, page: PAGE = 1, scorer: SCORER = "bm25", mode: MODE = "keyword"
         ) -> SearchResponse:
-            return run_search(searcher, q, k, page, scorer)  # blocks the loop for the whole search
+            return run_search(searcher, q, k, page, scorer, mode)  # blocks the loop for the whole search
 
     else:
 
         @r.get("/search", response_model=SearchResponse, responses=ERRORS)
-        def search(searcher: SEARCHER, q: Q, k: K = 10, page: PAGE = 1, scorer: SCORER = "bm25") -> SearchResponse:
-            return run_search(searcher, q, k, page, scorer)
+        def search(
+            searcher: SEARCHER, q: Q, k: K = 10, page: PAGE = 1, scorer: SCORER = "bm25", mode: MODE = "keyword"
+        ) -> SearchResponse:
+            return run_search(searcher, q, k, page, scorer, mode)
 
     return r
 
@@ -105,6 +117,7 @@ def stats(request: Request, searcher: SEARCHER, settings: Annotated[Settings, De
         size = 0.0
     return StatsResponse(
         version=__version__,
+        semantic=searcher.semantic_available,
         documents=index.num_docs,
         terms=len(index),
         tokens=sum(index.doc_lengths.values()),

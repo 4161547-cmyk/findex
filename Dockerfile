@@ -19,19 +19,26 @@ COPY README.md LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-editable
 
-# 3. corpus + index (cached until the code above changes). INDEX_FLAGS="--no-positions" halves the memory.
+# 3. corpus + index (cached until the code above changes)
 ARG INDEX_FLAGS=""
 COPY scripts/fetch_corpus.py ./scripts/
 RUN .venv/bin/python scripts/fetch_corpus.py --out /app/data \
  && .venv/bin/findex index /app/data --out /app/index.bin --workers 2 ${INDEX_FLAGS}
+
+# 4. embeddings for semantic/hybrid search (downloads all-MiniLM-L6-v2 once, ~90 MB; SEMANTIC=0 to skip)
+ARG SEMANTIC=1
+RUN mkdir -p /app/models && if [ "$SEMANTIC" = "1" ]; then \
+      .venv/bin/findex embed /app/index.bin --cache-dir /app/models; fi
 
 FROM python:3.13-slim-bookworm AS runtime
 RUN useradd --create-home --uid 10001 findex
 WORKDIR /app
 COPY --from=builder --chown=findex:findex /app/.venv /app/.venv
 COPY --from=builder --chown=findex:findex /app/data /app/data
-COPY --from=builder --chown=findex:findex /app/index.bin /app/index.bin
+COPY --from=builder --chown=findex:findex /app/index.bin* /app/
+COPY --from=builder --chown=findex:findex /app/models /app/models
 ENV PATH="/app/.venv/bin:$PATH" \
+    MODEL_CACHE=/app/models \
     PYTHONUNBUFFERED=1 \
     INDEX_PATH=/app/index.bin \
     HOST=0.0.0.0 \

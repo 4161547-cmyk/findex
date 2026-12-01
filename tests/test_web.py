@@ -151,3 +151,9 @@ def test_async_route_variant(small_index: Index, tmp_path: Path) -> None:
     app.dependency_overrides[get_searcher] = lambda: Searcher(small_index)
     with open_client(app) as c:
         assert c.get("/search", params={"q": "event"}).json()["total"] == 2
+
+
+def test_semantic_mode_without_embeddings_is_400(client: httpx.Client) -> None:
+    r = client.get("/search", params={"q": "x", "mode": "semantic"})
+    assert r.status_code == 400 and "findex embed" in r.json()["detail"]
+    assert client.get("/search", params={"q": "x", "mode": "fuzzy"}).status_code == 422

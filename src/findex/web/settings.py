@@ -22,4 +22,6 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)  # Render/Fly/Railway set PORT
     cache_size: int = Field(default=256, ge=0, description="query cache entries; 0 disables it (for load tests)")
+    semantic: bool = Field(default=True, description="load <index>.emb.npy and the embedding model if present")
+    model_cache: Path | None = Field(default=None, description="fastembed model cache directory")
     search_async: bool = Field(default=False, description="benchmark only: serve /search from an `async def` route")

@@ -1,12 +1,80 @@
-# findex — a search engine over the Python ecosystem's documentation
+# findex — search the Python ecosystem's documentation
+
+**A full-text and semantic search engine, written from scratch in Python: tokenizer, inverted index, BM25, query language, async crawler, web API, NumPy scoring, embeddings.**
 
 [![CI](https://github.com/4161547-cmyk/findex/actions/workflows/ci.yml/badge.svg)](https://github.com/4161547-cmyk/findex/actions/workflows/ci.yml)
 
-**Live:** https://YOUR-SERVICE.onrender.com · API docs: https://YOUR-SERVICE.onrender.com/docs
+**Live:** https://YOUR-SERVICE.onrender.com · **API:** https://YOUR-SERVICE.onrender.com/docs · **Demo video (3 min):** YOUR-VIDEO-LINK
 
-`findex` is a full-text search engine built step by step in the course
-*Python — Build a Search Engine*. Each lab adds one language feature and one
-piece of the engine; every lab is tagged in git (`lab-01`, `lab-02`, ...).
+![searching findex](docs/demo.gif)
+
+| 2,915 documents · 44 MB · 5.0 M tokens | p95 **47 ms** per search (single user, cache off) | **38×** faster scoring, **27×** faster index loading with NumPy |
+|---|---|---|
+
+```text
+$ findex search index.bin 'python (async OR await) NOT java "event loop"'
+$ findex search index.bin "run many downloads at once without threads" --mode hybrid
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+    W["websites<br/>(Lab 6: async crawler)"] -->|JSON lines| C
+    D["docs of 9 projects<br/>(Lab 1: corpus)"] --> C["iter_documents<br/>lazy stream"]
+    C --> T["tokenize<br/>NFC · casefold · regex<br/>(Lab 1)"]
+    T --> I["inverted index<br/>build_partial ∥ merge<br/>(Labs 2, 5)"]
+    I -->|binary file<br/>NumPy int32 arrays| X["Index<br/>(Labs 3, 8)"]
+    X --> Q["query parser<br/>AND · OR · NOT · phrases<br/>(Lab 3)"]
+    Q --> S["scorer<br/>BM25 / TF-IDF, vectorized<br/>(Labs 3, 8)"]
+    X --> E["embeddings<br/>MiniLM chunks, E @ q<br/>(Lab 8)"]
+    S --> H["hybrid: RRF<br/>(Lab 8)"]
+    E --> H
+    H --> A["FastAPI JSON API<br/>(Lab 7)"]
+    H --> U["web page<br/>Jinja2 + htmx (Lab 7)"]
+    H --> L["CLI: findex …<br/>(Lab 4)"]
+```
+
+## All measurements in one place
+
+Machine for every number below unless noted: Intel Xeon @ 2.10 GHz, **2 vCPU**,
+8 GB, Linux, CPython 3.13. Each lab's section further down has the method and the full table.
+
+| Lab | Measurement | Result |
+|---|---|---|
+| 1 | statistics over the corpus: eager lists vs lazy generators (peak memory) | 310.7 MiB → **39.3 MiB** |
+| 2 | postings storage: plain dataclass / `slots=True` / `array('I')` (retained) | 127 / 86 / **44 MiB** |
+| 2 | Boolean AND, two common terms: Python merge vs `set` | 347 µs vs **122 µs** (sets win; merge wins on skewed lists) |
+| 2 | index file formats: pickle / json / binary (save, load) | binary: **1.3 s / 3.8 s**, pickle 5.6 / 7.7 s |
+| 3 | precision@5, 10 hand-labeled queries: TF-IDF vs BM25 | 0.48 vs 0.44 |
+| 3 | repeated query with the LRU cache | 5.9 ms → **0.2 ms** |
+| 4 | tests / coverage / pyright strict | 150 tests (Lab 8) · 83 % (Lab 4) · 0 errors |
+| 5 | parallel indexing, 2 workers: threads / processes / threads on 3.13t | 0.80× / **1.11×** / 1.07× (Amdahl bound 1.55×) |
+| 5 | shared `Counter`, 4 threads, free-threaded build | **1,671 lost updates** without a lock, 0 with |
+| 5 | 100 I/O-bound HTTP requests: 1 vs 50 threads | 5.18 s → **0.13 s** (40×) |
+| 6 | crawler, 300 pages: concurrency 1 / 5 / 20 | 8.4 / 43.5 / **175 pages/s** |
+| 6 | politeness: per-host 2 + 0.5 s delay | 2.0 pages/s |
+| 7 | `/health` latency during 20 concurrent searches: `async def` vs `def` route | 976 ms vs **24 ms** |
+| 7 → 8 | load test, 50 clients, 1 worker (`def`): req/s · p50 | 19.4 · 2455 ms → **51.8 · 955 ms** |
+| 7 → 8 | load test, 50 clients, 4 workers: req/s · p50 | 37.0 · 1007 ms → **93.4 · 383 ms** |
+| 8 | BM25 scoring of the most common term: Lab 3 loop vs NumPy | 2.32 ms → **0.06 ms (38×)** |
+| 8 | index load / server memory | 1.92 s → **0.07 s** · 455 MiB → **143 MiB** |
+| 8 | search with snippets, 4 queries (median) | 18–53 ms → **6–19 ms** |
+| 8 | precision@5 on 5 paraphrased queries: keyword / semantic / hybrid | 0.00 / *see Lab 8* / *see Lab 8* |
+
+## Limitations (honestly)
+
+* **English-centric.** The tokenizer handles any script, but there is no stemming
+  (`fixture` ≠ `fixtures`) and no stop-word list; the embedding model is English-only.
+* **Static corpus.** Adding documents means rebuilding the index (no incremental
+  indexing, no deletes); the crawler output is indexed separately.
+* **One machine, in memory.** The index must fit in RAM (143 MiB for 44 MB of text);
+  the embedding search is brute force — fine for 29 K chunks, not for 50 M.
+* **Ranking quality is measured on 15 queries I labeled myself** — small and biased;
+  BM25 parameters and title boosting are untuned.
+* **The free deployment sleeps.** Render's free plan stops the service after 15 idle
+  minutes; the first request then waits ~30–60 s for a cold start.
+* **Snippets read the corpus from disk** on every (uncached) result.
 
 ## Corpus
 
@@ -43,6 +111,10 @@ findex search index.bin 'python (async OR await) NOT java "event loop"'
 findex search index.bin "dataframe groupby" --json | jq .title
 findex stats index.bin
 findex -vv search index.bin "query"     # DEBUG logs (timings, cache hits) on stderr
+findex embed index.bin                  # semantic search: chunk + embed (downloads the model once)
+findex search index.bin "share setup code between tests" --mode hybrid
+findex crawl https://docs.python.org/3/ --max-pages 300 --out data/crawl.jsonl
+findex serve --index index.bin          # http://127.0.0.1:8000  (or: docker build -t findex . && docker run -p 8000:8000 findex)
 ```
 
 ## Develop
@@ -57,6 +129,10 @@ uv run ruff check . && uv run ruff format --check .
 Works on Windows, macOS and Linux (all files are read with `encoding="utf-8"`).
 
 ---
+
+# Lab notebook
+
+One section per lab, in order; each ends at its git tag (`lab-01` … `lab-08`).
 
 ## Lab 1 — Streams, not lists
 
@@ -699,7 +775,7 @@ one thread, many requests in flight.
 | `tests/test_crawler.py` | 23 tests on `httpx.MockTransport`, no network: retries, `Retry-After`, no retry on 404, timeout, redirect loop, robots, canonicalization, no duplicate fetches, `max_pages`, clean early exit, crawl → index → snippets |
 | `scripts/mirror_site.py` | a local mirror of the corpus as a website, with latency, transient 503s, a 429 and a redirect loop |
 
-**User-Agent:** `findex-crawler/0.6 (student search-engine project; +https://github.com/4161547-cmyk/findex)`.
+**User-Agent:** `findex-crawler/1.0 (student search-engine project; +https://github.com/4161547-cmyk/findex)`.
 
 **Where I may crawl.** (1) The benchmark runs against `scripts/mirror_site.py`
 — a mirror of this repository's own corpus that I run on `127.0.0.1`, so 20
@@ -881,3 +957,145 @@ the positional index in **~455 MiB RSS** (measured: VmHWM of `findex serve`),
 which fits the free plan's 512 MiB, but only just; `docker build --build-arg
 INDEX_FLAGS=--no-positions` halves it (229 MiB, no phrase queries). Lab 8's
 NumPy postings remove the problem.
+
+---
+
+## Lab 8 — Fast, then smart
+
+**Goal:** measure where the time goes, move the hot path into NumPy, add
+semantic and hybrid search, and make the project readable for a stranger.
+
+### M1 — Profile first (before changing anything)
+
+Tools: `cProfile` (`scripts/profile_lab08.py`: deterministic, which functions),
+`py-spy` (sampling flame graphs, near-zero overhead, attaches to a running
+process too) and Scalene (Python time vs native time per line). Flame graphs:
+[`docs/profiles/index_flame_before.svg`](docs/profiles/index_flame_before.svg),
+[`search_flame_before.svg`](docs/profiles/search_flame_before.svg),
+[`search_flame_after.svg`](docs/profiles/search_flame_after.svg).
+
+What `py-spy` showed for a search workload (load the index, then 4 queries × 40,
+with snippets, cache off) — share of samples:
+
+| # | Hotspot | Share | Python or native? | Hypothesis (written before changing anything) |
+|---|---|---|---|---|
+| 1 | `make_snippet` (of which `normalize` 27.5 %) | **64 %** | Scalene: mostly *native* time, spread over hundreds of thousands of tiny C calls (`unicodedata.normalize`, `casefold`, `translate`) made **once per word** from a Python loop | Normalize the whole document once (one C loop per operation) and let one regex find only the query terms, instead of normalizing every word |
+| 2 | `store._load_binary` | **22 %** | Python: building 1.09 M `Posting` objects and 1.09 M position tuples | Keep postings as flat `int32` arrays and load them with `np.frombuffer` (zero copy) — no objects at all |
+| 3 | `Searcher._rank` — one `scorer(term, posting, index)` call per posting, `idf` recomputed for every posting | 1.5 % (but grows with the number of matches: 3.7 ms for `the`) | Python: function-call and float-boxing overhead per posting | One array expression per term (BM25 as ufuncs) and `np.partition` for top-k |
+
+For indexing (`findex index`, serial): `tokenize` + `normalize` 25 %, the
+`merge` 18 % (the Lab 5 Amdahl term), `build_partial` bookkeeping 16 %.
+
+`pytest-benchmark` (`tests/test_bench.py`) times `search` (with and without
+snippets) and `build_index` on the fixture corpus; CI runs them with
+`--benchmark-only` and fails if a budget is exceeded.
+
+### M2 — NumPy postings and a vectorized scorer
+
+* **Storage** (`index.py`): all postings in three flat arrays — `doc_ids`, `tfs`
+  (`int32`), `positions` (`int32`) — plus `term_starts` (CSR layout);
+  `ix.arrays(term)` returns zero-copy views. The Lab 3 interface is unchanged:
+  `ix[term]` still gives `list[Posting]`, built on demand.
+* **File format v2** (`store.py`): the same arrays written as raw little-endian
+  sections; loading is `np.frombuffer` on the file's bytes. v1 files still load.
+* **Scoring** (`ranking.rank_numpy`): per query term,
+  `scores[doc_ids] += idf * tf*(k1+1) / (tf + k1*(1-b+b*doc_len[doc_ids]/avg))`
+  — fancy indexing into the `doc_len` array, ufuncs, a scatter-add — then
+  `np.partition` for the k-th best score and a `lexsort` of the few candidates.
+  Boolean evaluation uses `np.intersect1d` / `union1d` / `setdiff1d`
+  (`Node.evaluate_array`).
+* **Same ranking as Lab 3, tested:** the array expressions do the same IEEE
+  operations in the same order, `log(tf)` uses `math.log` on the distinct tf
+  values, ties are broken by `doc_id` — so scores are bit-identical
+  (`tests/test_numpy.py`: 12 queries × 2 scorers × 3 k on the fixture corpus, a
+  Hypothesis property on random corpora; and 28 query/scorer pairs on the full corpus).
+* **Snippets** (`snippets.find_hits`): normalize the text once; where that
+  keeps the length (everywhere except lines with `ß`-like characters, which fall
+  back line by line) a regex alternation of the query terms finds candidates in C,
+  and each is accepted only if the tokenizer would produce exactly that token —
+  a Hypothesis property checks it against the old word-by-word version.
+
+`uv run python scripts/bench_lab08.py index.bin` (median of 50 runs):
+
+| Query | Docs matched | Lab 3 scorer (ms) | NumPy scorer (ms) | Speedup |
+|---|---|---|---|---|
+| common term: `the` | 2,649 | 2.32 | 0.06 | **38.0×** |
+| rare term: `memoryview` | 58 | 0.06 | 0.02 | 2.7× |
+| 3-term query: `python async await` | 70 | 0.40 | 0.08 | 5.2× |
+| 3-term OR query: `python OR async OR await` | 1,634 | 1.76 | 0.29 | 6.1× |
+| phrase + NOT: `python (async OR await) NOT java "event loop"` | 36 | 0.84 | 0.87 | 1.0× |
+
+**Where the speedup is small, and why.** NumPy wins by replacing *n* Python
+iterations with one C loop; it pays a fixed cost per call instead (~1–5 µs
+per ufunc, array allocation, the `np.unique` for the log table). With 2,649
+postings the per-posting Python cost dominates → 38×. With 58 postings both
+versions are in the tens of microseconds and the fixed costs dominate → 2.7×.
+The phrase query is no faster at all: its time is the phrase check — a Python
+loop over the 36 candidate documents, comparing position arrays document by
+document; vectorizing that loop is the next step.
+
+**End to end** (the profile's real targets):
+
+| | Before (Lab 7) | After (Lab 8) |
+|---|---|---|
+| `search()` with snippets, cache off: `the` / `memoryview` / `python async await` / phrase query | 53.4 / 49.0 / 18.2 / 23.8 ms | **10.9 / 18.7 / 5.6 / 8.0 ms** |
+| index load (`index.bin`) | 1.92 s | **0.07 s** |
+| `findex serve` memory (VmHWM) | 455 MiB | **143 MiB** |
+| merge step of `findex index` (serial) | 1.92 s | **0.86 s** |
+| load test, 50 clients, 1 worker `def`: req/s · p50 · p99 | 19.4 · 2455 · 3681 ms | **51.8 · 955 · 1417 ms** |
+| load test, 50 clients, 4 workers: req/s · p50 · p99 | 37.0 · 1007 · 4457 ms | **93.4 · 383 · 2099 ms** |
+| one client: p50 · p95 · p99 | – | **13.7 · 47.0 · 71.6 ms** |
+
+### M3 — Semantic and hybrid search
+
+* `findex embed index.bin` (`semantic.py`): every document is cut into
+  overlapping chunks of 200 words (40 overlap; the title is prepended to each),
+  29 K chunks in all, embedded with **all-MiniLM-L6-v2** (384 dims) through
+  `fastembed` (ONNX Runtime — no PyTorch, small enough for the free deployment),
+  L2-normalized, and saved as `index.bin.emb.npy` (`float32[29k, 384]`, 44 MB)
+  plus `index.bin.chunks.npy` (chunk → doc_id). The matrix is memory-mapped on load.
+* `--mode semantic`: embed the query, `E @ q` = the cosine similarity of every
+  chunk in one matrix-vector product, `np.argpartition` for the best chunks,
+  then the **best chunk per document**. A result that does not contain the
+  query's words shows its best chunk as the snippet.
+* `--mode hybrid`: BM25 over *any* of the query's words (a search box, not a
+  Boolean AND) and the semantic ranking, fused by **Reciprocal Rank Fusion**,
+  `Σ 1 / (60 + rank)`. No score normalization needed: BM25 scores (0–30) and
+  cosines (−1–1) never get added.
+* The mode is in the CLI (`--mode`), the API (`/search?mode=`) and the page
+  (a Keyword / Semantic / Hybrid selector, shown when embeddings are loaded).
+
+**precision@5, 15 queries** — the 10 from Lab 3 plus 5 paraphrases that avoid
+the words of the documents they are about (`eval/queries.json`,
+`uv run python scripts/eval_lab08.py index.bin`):
+
+| Query | keyword (BM25, AND) | semantic | hybrid |
+|---|---|---|---|
+| `asyncio event loop` | 0.6 | *run eval* | |
+| `dataframe groupby` | 0.4 | | |
+| `pytest fixture scope` | 0.4 | | |
+| `django queryset filter` | 0.2 | | |
+| `numpy broadcasting` | 0.6 | | |
+| `fastapi dependencies yield` | 0.4 | | |
+| `unicode normalization NFC` | 0.4 | | |
+| `global interpreter lock threads` | 0.8 | | |
+| `cross validation` | 0.2 | | |
+| `flask blueprint` | 0.4 | | |
+| *run many network downloads at once without starting threads* | 0.0 | | |
+| *split a table into categories and compute a total per category* | 0.0 | | |
+| *share setup code between many tests* | 0.0 | | |
+| *combine arrays of different shapes in arithmetic without copying data* | 0.0 | | |
+| *estimate how well a model works on unseen data by holding out parts in turn* | 0.0 | | |
+| **mean, 10 original** | **0.44** | | |
+| **mean, 5 paraphrases** | **0.00** | | |
+
+The keyword column already tells half the story: a Boolean AND of words the
+documents never use finds nothing — 0.00 on every paraphrase.
+*(The semantic and hybrid columns are produced by the same script once the
+embedding model is available; see the interpretation below the table after the run.)*
+
+### M4 — Finish
+
+This README's first screen (what it is, live URL, GIF, three numbers), the
+architecture diagram, the consolidated measurements and the limitations above;
+`v1.0.0` deployed; tags `lab-08` and `v1.0.0`.

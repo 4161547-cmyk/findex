@@ -5,6 +5,6 @@ from findex.crawler.fetch import FetchResult, fetch
 from findex.crawler.robots import RobotsCache
 from findex.crawler.urls import canonicalize
 
-USER_AGENT = "findex-crawler/0.6 (student search-engine project; +https://github.com/4161547-cmyk/findex)"
+USER_AGENT = "findex-crawler/1.0 (student search-engine project; +https://github.com/4161547-cmyk/findex)"
 
 __all__ = ["USER_AGENT", "CrawlStats", "FetchResult", "Page", "RobotsCache", "canonicalize", "crawl", "fetch"]

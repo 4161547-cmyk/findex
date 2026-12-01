@@ -38,12 +38,15 @@ def home(
     q: Annotated[str, Query(max_length=200)] = "",
     page: Annotated[int, Query(ge=1, le=100)] = 1,
     scorer: Literal["bm25", "tfidf"] = "bm25",
+    mode: Literal["keyword", "semantic", "hybrid"] = "keyword",
 ) -> HTMLResponse:
     result: SearchResponse | None = None
     error = None
+    if not searcher.semantic_available:
+        mode = "keyword"
     if q.strip():
         try:
-            result = run_search(searcher, q, 10, page, scorer)
+            result = run_search(searcher, q, 10, page, scorer, mode)
         except HTTPException as e:
             error = str(e.detail)
     return templates.TemplateResponse(
@@ -52,6 +55,8 @@ def home(
         {
             "q": q,
             "scorer": scorer,
+            "mode": mode,
+            "semantic": searcher.semantic_available,
             "result": result,
             "error": error,
             "examples": EXAMPLES,

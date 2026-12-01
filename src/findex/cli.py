@@ -54,6 +54,7 @@ class ScorerChoice(StrEnum):
 
 
 class EngineChoice(StrEnum):
+    numpy = "numpy"
     merge = "merge"
     set = "set"
 
@@ -100,6 +101,12 @@ def _load(path: Path) -> Index:
         return store.load(path)
     except (OSError, ValueError, TypeError, EOFError, KeyError, struct.error, pickle.UnpicklingError) as e:
         raise fail(f"cannot read index {path}: {e}") from None
+
+
+class ModeChoice(StrEnum):
+    keyword = "keyword"
+    semantic = "semantic"
+    hybrid = "hybrid"
 
 
 class ExecutorChoice(StrEnum):
@@ -256,6 +263,30 @@ def crawl_cmd(
     )
 
 
+@app.command("embed")
+def embed_cmd(
+    index_path: Annotated[Path, typer.Argument(metavar="INDEX", help="Index file built by `findex index`.")],
+    model: Annotated[str, typer.Option(help="fastembed model name.")] = "sentence-transformers/all-MiniLM-L6-v2",
+    cache_dir: Annotated[Path | None, typer.Option(help="Where to keep the downloaded model.")] = None,
+) -> None:
+    """Chunk every document of INDEX, embed the chunks, save INDEX.emb.npy / .chunks.npy."""
+    from findex.semantic import FastEmbedder, build_embeddings, iter_chunks
+
+    index = _load(index_path)
+    if index.root is None:
+        raise fail("this index does not know where its corpus is (root), so the text cannot be embedded")
+    err.print(f"loading model {model} (downloaded once, ~90 MB) ...")
+    embedder = FastEmbedder(model, cache_dir=str(cache_dir) if cache_dir else None)
+    n_chunks = sum(1 for _ in iter_chunks(index))
+    t0 = time.perf_counter()
+    with Progress(
+        TextColumn("[bold]embedding"), BarColumn(), MofNCompleteColumn(), TimeElapsedColumn(), console=err
+    ) as progress:
+        task = progress.add_task("embed", total=n_chunks)
+        n, dims = build_embeddings(index, index_path, embedder, on_progress=lambda k: progress.advance(task, k))
+    err.print(f"[green]embedded[/] {n:,} chunks x {dims} dims in {time.perf_counter() - t0:.0f} s")
+
+
 @app.command("serve")
 def serve_cmd(
     index_path: Annotated[
@@ -295,16 +326,29 @@ def search_cmd(
     query: Annotated[str, typer.Argument(help="Query, e.g. 'python (async OR await) NOT java \"event loop\"'.")],
     k: Annotated[int, typer.Option("--k", "-k", min=1, help="Number of results.")] = 10,
     scorer: Annotated[ScorerChoice, typer.Option(help="Ranking function.")] = ScorerChoice.bm25,
-    engine: Annotated[EngineChoice, typer.Option(help="Boolean evaluation engine.")] = EngineChoice.merge,
+    engine: Annotated[
+        EngineChoice, typer.Option(help="numpy (vectorized) or the Lab 2-3 Python merge/set engines.")
+    ] = EngineChoice.numpy,
     as_json: Annotated[bool, typer.Option("--json", help="JSON lines on stdout instead of a table.")] = False,
+    mode: Annotated[
+        ModeChoice, typer.Option(help="keyword (BM25), semantic (embeddings) or hybrid (both, RRF).")
+    ] = ModeChoice.keyword,
 ) -> None:
     """Search INDEX and print ranked results."""
     index = _load(index_path)
-    searcher = Searcher(index)
+    semantic, embedder = None, None
+    if mode is not ModeChoice.keyword:
+        from findex.semantic import FastEmbedder, SemanticIndex
+
+        semantic = SemanticIndex.load(index_path)
+        if semantic is None:
+            raise fail(f"no embeddings next to {index_path}: run `findex embed {index_path}` first")
+        embedder = FastEmbedder(semantic.model)
+    searcher = Searcher(index, semantic=semantic, embedder=embedder)
     t0 = time.perf_counter()
     try:
         mark = ("", "") if as_json else (_OPEN, _CLOSE)
-        results = searcher.search(query, SCORERS[scorer.value], k, engine=engine.value, mark=mark)
+        results = searcher.search(query, SCORERS[scorer.value], k, engine=engine.value, mark=mark, mode=mode.value)
     except (QuerySyntaxError, PositionsRequiredError) as e:
         raise fail(f"bad query {query!r}: {e}") from None
     elapsed = time.perf_counter() - t0
@@ -320,7 +364,8 @@ def search_cmd(
     if not results:
         err.print(f"no documents match {query!r}")
         return
-    table = Table(title=f"{query}  ·  {scorer.value}  ·  {elapsed * 1000:.1f} ms", show_lines=True)
+    ranking = scorer.value if mode is ModeChoice.keyword else mode.value
+    table = Table(title=f"{query}  ·  {ranking}  ·  {elapsed * 1000:.1f} ms", show_lines=True)
     table.add_column("#", justify="right", style="dim")
     table.add_column("score", justify="right")
     table.add_column("document", overflow="fold")

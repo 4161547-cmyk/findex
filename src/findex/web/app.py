@@ -21,12 +21,26 @@ from fastapi.staticfiles import StaticFiles
 
 from findex import __version__, store
 from findex.ranking import Searcher
+from findex.semantic import Embedder, FastEmbedder, SemanticIndex
 from findex.web import api, ui
 from findex.web.logs import request_id
 from findex.web.settings import Settings
 
 log = logging.getLogger("findex.web")
 HERE = Path(__file__).parent
+
+
+def load_semantic(settings: Settings) -> tuple[SemanticIndex | None, Embedder | None]:
+    """Embeddings + model, if `findex embed` was run for this index; otherwise keyword-only."""
+    semantic = SemanticIndex.load(settings.index_path)
+    if semantic is None:
+        return None, None
+    try:
+        embedder = FastEmbedder(semantic.model, cache_dir=str(settings.model_cache) if settings.model_cache else None)
+    except Exception as e:
+        log.error("embedding model %s unavailable (%s): semantic search off", semantic.model, e)
+        return None, None
+    return semantic, embedder
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -51,8 +65,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except (OSError, ValueError, TypeError, EOFError) as e:
                 log.error("cannot load index %s: %s", settings.index_path, e)
                 return
-            app.state.searcher = Searcher(index, cache_size=settings.cache_size)
-            log.info("index %s loaded in %.1f s: %r", settings.index_path, time.perf_counter() - t0, index)
+            semantic, embedder = None, None
+            if settings.semantic:
+                semantic, embedder = await asyncio.to_thread(load_semantic, settings)
+            app.state.searcher = Searcher(index, cache_size=settings.cache_size, semantic=semantic, embedder=embedder)
+            log.info(
+                "index %s loaded in %.1f s: %r; semantic search %s",
+                settings.index_path,
+                time.perf_counter() - t0,
+                index,
+                "on" if embedder else "off",
+            )
 
         loader = asyncio.create_task(load())
         try:
