@@ -182,7 +182,7 @@ def build_index(docs: Iterable[Document], *, positions: bool = False, root: str 
             for term, tf in counts.items():
                 postings[term].append(Posting(doc.doc_id, tf))
         doc_lengths[doc.doc_id] = n_tokens
-        doc_meta[doc.doc_id] = DocMeta(doc.path, title_of(doc.text, doc.path))
+        doc_meta[doc.doc_id] = DocMeta(doc.path, doc.title or title_of(doc.text, doc.path), doc.offset)
 
     # dict(...) freezes the defaultdict: a lookup of an unknown term must not create it
     return Index(dict(postings), doc_lengths, doc_meta, has_positions=positions, root=root)

@@ -85,7 +85,7 @@ def _header(index: Index) -> dict[str, Any]:
         "has_positions": index.has_positions,
         "root": index.root,
         "doc_lengths": list(index.doc_lengths.items()),
-        "doc_meta": [[i, m.path, m.title] for i, m in index.doc_meta.items()],
+        "doc_meta": [[i, m.path, m.title, m.offset] for i, m in index.doc_meta.items()],
     }
 
 
@@ -93,7 +93,7 @@ def _from_header(header: dict[str, Any], postings: dict[str, list[Posting]]) -> 
     return Index(
         postings,
         {int(i): n for i, n in header["doc_lengths"]},
-        {int(i): DocMeta(p, t) for i, p, t in header["doc_meta"]},
+        {int(row[0]): DocMeta(*row[1:]) for row in header["doc_meta"]},  # 3 columns before Lab 6, 4 after
         has_positions=header["has_positions"],
         root=header.get("root"),
     )

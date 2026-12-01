@@ -16,11 +16,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
+from findex.documents import document_text
 from findex.index import Index
 from findex.models import Posting
 from findex.query import parse
 from findex.search import Engine
-from findex.snippets import snippet_for
+from findex.snippets import make_snippet
 from findex.timing import timed
 
 log = logging.getLogger(__name__)
@@ -104,7 +105,8 @@ class Searcher:
         self._snippet = functools.lru_cache(maxsize=4 * cache_size)(self._make_snippet)
 
     def _make_snippet(self, doc_id: int, terms: frozenset[str], mark: tuple[str, str]) -> str:
-        return snippet_for(self.index.root, self.index.meta(doc_id).path, terms, mark=mark)
+        text = document_text(self.index, doc_id)
+        return make_snippet(text, terms, mark=mark) if text else ""
 
     def _rank(self, query: str, scorer: Scorer, k: int, engine: Engine) -> tuple[tuple[int, float], ...]:
         node = parse(query)

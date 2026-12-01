@@ -6,7 +6,6 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Collection
-from pathlib import Path
 
 from findex.tokenize import WORD_RE, normalize
 
@@ -70,17 +69,3 @@ def make_snippet(text: str, terms: Collection[str], *, width: int = 80, mark: tu
     parts.append(text[cursor:hi])
     body = _WS.sub(" ", _RULE.sub(" ", "".join(parts))).strip()
     return f"{'…' if lo > 0 else ''}{body}{'…' if hi < len(text) else ''}"
-
-
-def snippet_for(
-    root: str | None, path: str, terms: Collection[str], *, width: int = 80, mark: tuple[str, str] = ("**", "**")
-) -> str:
-    """Read the document from the corpus and build its snippet ('' if unavailable)."""
-    if root is None:
-        return ""
-    file = Path(root) / path
-    try:
-        text = file.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return make_snippet(text, terms, width=width, mark=mark)

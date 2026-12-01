@@ -23,8 +23,10 @@ TEXT_SUFFIXES = frozenset({".txt", ".rst", ".md"})
 
 class Document(NamedTuple):
     doc_id: int
-    path: str
+    path: str  # file path relative to the corpus root, or the page URL for a .jsonl corpus
     text: str
+    title: str | None = None  # known title (crawled pages); None -> derived from the text
+    offset: int = -1  # byte offset of the record in a .jsonl corpus (to re-read it for snippets)
 
 
 def iter_paths(root: Path) -> Iterator[Path]:
@@ -46,8 +48,12 @@ def read_text(path: Path) -> str:
 
 
 def iter_jsonl(path: Path, start_id: int = 0) -> Iterator[Document]:
-    with path.open(encoding="utf-8", errors="replace") as f:
-        for lineno, line in enumerate(f, start=1):  # the file object is a lazy iterator of lines
+    """One document per line: ``{"text": ..., "url"?: ..., "title"?: ...}`` (the crawler's format)."""
+    offset = 0
+    with path.open("rb") as f:  # binary, to know each line's byte offset
+        for lineno, raw in enumerate(f, start=1):  # the file object is a lazy iterator of lines
+            line_offset, offset = offset, offset + len(raw)
+            line = raw.decode("utf-8", errors="replace")
             if not line.strip():
                 continue
             try:
@@ -55,8 +61,22 @@ def iter_jsonl(path: Path, start_id: int = 0) -> Iterator[Document]:
             except json.JSONDecodeError:
                 log.warning("bad JSON on %s:%d, skipped", path, lineno)
                 continue
-            yield Document(start_id, f"{path}:{lineno}", str(record.get("text", "")))
+            title = record.get("title")
+            yield Document(
+                start_id,
+                str(record.get("url") or f"{path.name}:{lineno}"),
+                str(record.get("text", "")),
+                str(title) if title else None,
+                line_offset,
+            )
             start_id += 1
+
+
+def read_jsonl_text(path: Path, offset: int) -> str:
+    """The ``text`` of the record that starts at byte *offset* of a .jsonl corpus."""
+    with path.open("rb") as f:
+        f.seek(offset)
+        return str(json.loads(f.readline().decode("utf-8", errors="replace")).get("text", ""))
 
 
 def iter_documents(root: Path) -> Iterator[Document]:

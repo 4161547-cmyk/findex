@@ -16,5 +16,6 @@ class Posting:
 
 @dataclass(frozen=True, slots=True)
 class DocMeta:
-    path: str
+    path: str  # relative file path, or URL for crawled pages
     title: str
+    offset: int = -1  # byte offset in a .jsonl corpus; -1 for a directory corpus
