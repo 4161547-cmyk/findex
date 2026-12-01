@@ -26,9 +26,34 @@ from pathlib import Path
 def peak_rss_mib() -> float:
     """Peak resident set size of *this* process, in MiB (Linux/macOS/Windows)."""
     if sys.platform == "win32":
-        import psutil
+        try:
+            import psutil
 
-        return psutil.Process().memory_info().peak_wset / 2**20
+            return psutil.Process().memory_info().peak_wset / 2**20
+        except ImportError:  # e.g. a free-threaded venv without a psutil wheel: ask Windows directly
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                    (n, ctypes.c_size_t)
+                    for n in (
+                        "PeakWorkingSetSize",
+                        "WorkingSetSize",
+                        "QuotaPeakPagedPoolUsage",
+                        "QuotaPagedPoolUsage",
+                        "QuotaPeakNonPagedPoolUsage",
+                        "QuotaNonPagedPoolUsage",
+                        "PagefileUsage",
+                        "PeakPagefileUsage",
+                    )
+                ]
+
+            c = Counters()
+            c.cb = ctypes.sizeof(c)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()  # type: ignore[attr-defined]
+            ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(c), c.cb)  # type: ignore[attr-defined]
+            return c.PeakWorkingSetSize / 2**20
     import resource
 
     kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

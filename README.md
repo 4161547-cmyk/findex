@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/4161547-cmyk/findex/actions/workflows/ci.yml/badge.svg)](https://github.com/4161547-cmyk/findex/actions/workflows/ci.yml)
 
-**Live:** https://YOUR-SERVICE.onrender.com · **API:** https://YOUR-SERVICE.onrender.com/docs · **Demo video (3 min):** YOUR-VIDEO-LINK
+**Live:** https://findex-4k2t.onrender.com · **API:** https://findex-4k2t.onrender.com/docs · **Demo video (3 min):** YOUR-VIDEO-LINK
 
 ![searching findex](docs/demo.gif)
 
